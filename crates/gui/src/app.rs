@@ -1693,7 +1693,6 @@ impl PbixApp {
         let surface = cx.theme().popover;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let radius = cx.theme().radius_lg;
         let hover = cx.theme().muted;
 
         let exporting = self.stage == Stage::Exporting;
@@ -1795,17 +1794,14 @@ impl PbixApp {
             // 提示条盖在卡片上, 别让点击落到下面的列表
             .occlude()
             .child(
+                // 外层: 比内容深一档的米色, 充当"边框那一圈"
                 div()
-                    .flex()
-                    .items_start()
-                    .gap_2()
                     .w(px(480.))
-                    .rounded(radius)
+                    .rounded(px(16.))
                     .border_1()
                     .border_color(border)
-                    .bg(surface)
-                    .px_4()
-                    .py_3()
+                    .bg(cx.theme().background)
+                    .p(px(6.))
                     // 卡片和提示条颜色太近, 没有阴影就分不出层次
                     .shadow(vec![
                         BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
@@ -1815,8 +1811,21 @@ impl PbixApp {
                             .blur_radius(px(3.))
                             .spread_radius(px(-3.)),
                     ])
-                    .child(body)
-                    .child(close),
+                    // 内层: 内容面板, 比外层亮, 圆角跟着缩一档
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap_2()
+                            .rounded(px(11.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface)
+                            .px_4()
+                            .py_3()
+                            .child(body)
+                            .child(close),
+                    ),
             )
     }
 }
