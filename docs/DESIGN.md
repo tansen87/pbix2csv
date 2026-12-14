@@ -304,7 +304,7 @@ pbix2csv export model.pbix -o out/
 | **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | ✅ 已完成：`s6_types.pbix` 22 列 110 格，仅 20 处差异且全部可解释（见 11.8） |
 | **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | ✅ 已完成：1.52 亿行导出 92 秒，行数精确一致 |
 | **S8 工程化** | 多表、并发、进度、manifest、错误信息 | 2–3 天 | 一个目录里 20 个 pbix 批量跑完不中断 |
-| **S9 GUI** | gpui-kit 壳: 拖入 → 选表 → 进度 → 结果 | 3–5 天 | 全程不阻塞、可取消、进度不停顿 |
+| **S9 GUI** | gpui-kit 壳: 选文件 → 选表 → 进度 → 结果 | 3–5 天 | ✅ 已完成：单窗口, 后台线程导出, 与 CLI 输出逐字节一致 |
 
 合计 **4–5.5 周**(单人, 熟悉 Rust 与 GPUI).S1 若 oracle 不通要 +3~5 天；S9 可以随时穿插做(core 稳定后就能接 GUI).
 
@@ -348,8 +348,10 @@ pbix2csv/                  # workspace
 ├── crates/core/           # 解析 + CSV 写出 + 进度事件；不依赖 gpui, 不依赖 async 运行时
 ├── crates/cli/            # clap 薄壳
 └── crates/gui/            # gpui-kit 应用
-    Cargo.toml  →  gpui-kit = "0.13"
+    Cargo.toml  →  gpui-kit = "1.0"
 ```
+
+**工具链要求**: gpui 0.3 用了 std 里较新的 `mem::DropGuard` 和 `str::trim_prefix`, 1.95 的工具链会直接 E0658 编不过, 需要 **1.100 及以上的 stable**. 仓库根放了 `rust-toolchain.toml`(`channel = "stable"`) 把版本钉住, 否则默认工具链可能还停在旧版本上.
 
 `gpui-kit` 是 GPUI 之上的伞壳(`gpui-base` + `gpui-component` + 资源与主题), `use gpui_kit::*;` 就能拿到 GPUI 本体和 60+ 现成组件(表格、按钮、输入框、对话框、通知等), 不用自己从零搭控件.开窗前必须先 `gpui_kit::init(cx)`.
 
@@ -357,10 +359,10 @@ pbix2csv/                  # workspace
 
 GPUI 的渲染与事件在一条线程上, **任何解析/解码都不能在这里跑**, 否则窗口直接卡死.约定: 
 
-- core 暴露同步的 `export(opts, &mut dyn FnMut(Event))`, 不引入 tokio；
-- GUI 用 `cx.background_executor().spawn(...)` 把导出丢到后台, 事件通过 channel 回传；
-- 前台用 `cx.spawn(async move |this, cx| { ... })` 消费事件, `this.update(cx, ...)` 里改状态、`cx.notify()` 触发重绘；
-- **进度事件必须节流**: 每 100 ms 或每 5 万行发一次.逐行 `notify()` 会把渲染线程打满, 表现是"进度条在动但窗口拖不动".
+- core 暴露同步的 `export_table(..., &mut FnMut(rows, segs))`, 不引入 tokio；
+- GUI 开一条 **std 线程**跑解析与导出, 事件走 `mpsc::channel`; 主线程用 `cx.spawn` + 80 ms `timer` 轮询取事件；
+- **不用 `background_executor`**: 它要求 `Send`, 而 `AbfData`/`Model` 是 mmap + SQLite 临时文件, 跨线程搬不干净; 更重要的是线程里常驻已加载的模型, "先看表再导出"不用重复解压 2.2 GB；
+- 事件不逐行发, 只在**段边界**发(一段 1,048,576 行), 天然节流.
 
 ```
 事件: Opened(Vec<TableInfo>) | Progress { table, rows, bytes }
@@ -380,43 +382,27 @@ GPUI 的渲染与事件在一条线程上, **任何解析/解码都不能在这�
 
 状态机: `空 → 解析中 → 就绪(选表) → 导出中 → 完成 / 失败`.任一阶段失败都留在当前页显示原因, 不要跳空白页.
 
-### 10.4 骨架(示意, 按当前版本 API 校准)
+### 10.4 实际实现(S9 已完成)
 
-```rust
-fn main() {
-    Application::new().run(|cx: &mut App| {
-        gpui_kit::init(cx);                       // 必须先于开窗
-        cx.open_window(WindowOptions::default(), |_, cx| {
-            cx.new(|cx| AppRoot::new(cx))
-        }).unwrap();
-    });
-}
-
-// 点"导出"
-fn start_export(&mut self, cx: &mut Context<Self>) {
-    let opts = self.build_options();
-    let (tx, rx) = async_channel::bounded(256);
-    let cancel = self.cancel.clone();
-
-    cx.background_executor().spawn(async move {
-        pbix2csv_core::export(opts, cancel, |ev| { let _ = tx.try_send(ev); });
-    }).detach();
-
-    cx.spawn(async move |this, cx| {
-        while let Ok(ev) = rx.recv().await {
-            this.update(cx, |this, cx| { this.apply(ev); cx.notify(); }).ok();
-        }
-    }).detach();
-}
+```
+crates/gui/src/
+├── main.rs      # application().with_assets().run：init → open_window
+├── worker.rs    # 工作线程: 持有 AbfData + Model, 收 Open/Export 命令, 回 Opened/Progress/Exported/Failed
+└── app.rs       # PbixApp: 阶段状态机 + 三个渲染区(文件 / 表 / 列) + 底部进度
 ```
 
-### 10.5 几个容易踩的点
+界面按"一个窗口做一件事"设计, 只保留四个区域: 文件行、表列表(固定高 40)、列预览(占剩余空间)、底部状态与主按钮. `导出 CSV…` 是唯一的主按钮, 只在模型就绪可用.
 
-- **别在 `render` 里读文件**: GPUI 的 `render` 每帧都可能跑, 任何 IO 都会变成卡顿.
-- **表/列列表用虚拟化**: 几百张表、上千列的模型很常见, 全量渲染会明显掉帧.
-- **路径与设置持久化**: 上次的输出目录、线程数、引号档写进 `%APPDATA%\pbix2csv\settings.json`, 下次开窗直接可用.
-- **大数字格式化**: 进度里的行数用千分位, 但**不要**用 locale 的 `NumberFormat`, 自己插分隔符即可(否则不同系统显示不一致).
-- **失败要好读**: 把 core 的错误枚举映射成一句人话 + 一个"复制详情"按钮, 不要把 `io::Error` 的 `Debug` 直接甩到界面上.
+阶段状态机: `Empty → Loading → Ready → Exporting → Done`, 任一步失败回到之前可用的阶段并在底部用 `danger` 色显示原因.
+
+### 10.5 几个容易踩的点(都是实测踩过的)
+
+- **gpui-fast 后端不要开**: 它是 `gpui-kit` 的一个 feature, 但实测(截图对比)在本项目里 `cx.notify()` 之后窗口不重绘——界面一直停在初始状态, 而在默认后端下正常. 排查时靠日志确认 `Opened` 事件已到达, 才定位到是渲染层没刷.
+- **`overflow_y_scroll()` 属于 `StatefulInteractiveElement`**, 必须先在 `div()` 上给 `.id(...)`, 否则报"no method named overflow_y_scroll".
+- **`Sizable` / `Disableable` 不在同一层**: `.small()` 来自 `gpui_kit::component::Sizable`, `.disabled()` 来自 `gpui_kit::base::Disableable`, 两个都得显式 `use`.
+- **`cx.prompt_for_paths` 返回 oneshot**, 要在 `cx.spawn` 里 `rx.await`, 结果形如 `Ok(Ok(Some(paths)))`; Windows 上自定义的 `prompt` 文案会变成对话框主按钮的文字.
+- **debug 构建别用来测大文件**: 字典解码在 debug 下慢一到两个数量级, `big.pbix` 会几分钟都不出第一行——看起来像卡死, 其实是没优化.
+- **改带中文的源码不要用 PowerShell 的 `Set-Content`**, 会把 UTF-8 读成 GBK 再写回去, 注释直接变乱码(这次又把 `Cargo.toml` 的 description 弄坏过一回).
 
 ---
 

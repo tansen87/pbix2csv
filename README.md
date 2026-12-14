@@ -17,8 +17,32 @@ DaxStudio 的整模型导出按 `TOPNSKIP` 1 万行一批反复扫表, 且逐单
 
 - **core**: 解析与 CSV 写出, 纯逻辑, 不依赖 UI.
 - **cli**: 脚本化、批量跑.
-- **gui**: `gpui-kit` 桌面应用(拖入 pbix → 选表 → 进度 → 打开目录).
+- **gui**: `gpui-kit` 桌面应用(选 pbix → 选表 → 进度 → 结果).
+
+## 怎么跑
+
+需要 **Rust 1.100 以上的 stable**(gpui 0.3 用了 `mem::DropGuard` 等较新的 std API, 旧工具链会 E0658). 仓库根的 `rust-toolchain.toml` 已经钉住 `stable`.
+
+```sh
+# CLI
+cargo run -p pbix2csv-cli -- list  testdata\small.pbix
+cargo run -p pbix2csv-cli -- export testdata\small.pbix --table GL_TEST -o out.csv
+
+# 桌面端(建议 release, debug 下字典解码慢一两个数量级)
+cargo run --release -p pbix2csv-gui
+```
 
 ## 现状
 
-设计阶段, 尚无代码.推进顺序见 `docs/DESIGN.md` 第 7 节(S0 探针 → S1 XPress9 → … → S9 GUI).
+S0–S9 全部完成, 每个里程碑都有实测记录(`docs/DESIGN.md` 第 11 节):
+
+| 里程碑 | 结果 |
+|---|---|
+| S1 XPress9 | 2.2 GB → 2.9 GB, 1487 chunk, 约 14 秒 |
+| S3 元数据 | 直接读 `metadata.sqlitedb`, 列出表/列/类型 |
+| S4/S5 列解码 | 数值列 + 字符串字典, 小样本 12 列与源 CSV 完全一致 |
+| S6 类型文本化 | 22 列 110 格, 差异全部可解释(含 Power BI 的 1/300 秒精度) |
+| S7 流式导出 | 1.52 亿行 → 11.56 GB CSV, 导出 92 秒 |
+| S9 GUI | 单窗口, 后台线程导出, 输出与 CLI 逐字节一致 |
+
+命令行和窗口都只做一件事: 把某张表原样写成 CSV. 不做查询、不做筛选、不做类型推断——那些留给下游.

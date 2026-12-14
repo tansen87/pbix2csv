@@ -1,10 +1,31 @@
-//! pbix2csv 桌面端(S9 才动工).
+//! pbix2csv 桌面端。
 //!
-//! 开工前先读 `docs/DESIGN.md` 第 10 节: 
-//! - `gpui_kit::init(cx)` 必须先于开窗；
-//! - 解码/写盘全部放 `cx.background_executor()`, 主线程只消费事件；
-//! - 进度事件按 100ms 或 5 万行节流, 否则渲染线程会被打满.
+//! `gpui_kit::init` 必须先于开窗; 窗口由 `open_window` 包一层 `Root`,
+//! 这样对话框、通知、tooltip 才有地方挂。
+
+mod app;
+mod worker;
+
+use app::PbixApp;
+use gpui_kit::*;
 
 fn main() {
-    eprintln!("GUI 尚未实现(计划在 S9).可先用 `pbix2csv probe` / `pbix2csv list`.");
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("pbix2csv".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| PbixApp::new(window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
 }
