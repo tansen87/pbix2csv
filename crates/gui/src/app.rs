@@ -122,6 +122,8 @@ pub struct PbixApp {
     batch_bytes: u64,
     /// 本批已经写完几张
     batch_tables: usize,
+    /// 底部提示条是否显示; 只有用户点 × 才关
+    toast_open: bool,
     stage: Stage,
     rows_done: u64,
     rows_total: u64,
@@ -171,6 +173,7 @@ impl PbixApp {
             current_table: None,
             batch_bytes: 0,
             batch_tables: 0,
+            toast_open: false,
             stage: Stage::Empty,
             rows_done: 0,
             rows_total: 0,
@@ -188,10 +191,6 @@ impl PbixApp {
             column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
         }
-    }
-
-    fn selected_table(&self) -> Option<&TableView> {
-        self.selected.and_then(|ix| self.tables.get(ix))
     }
 
     fn visible_columns(&self, table_ix: usize) -> Vec<(usize, ColumnRow)> {
@@ -331,6 +330,7 @@ impl PbixApp {
         self.current_table = None;
         self.batch_bytes = 0;
         self.batch_tables = 0;
+        self.toast_open = false;
         self.error = None;
         self.notice = None;
         self.rows_done = 0;
@@ -444,6 +444,8 @@ impl PbixApp {
         self.segments = 0;
         self.preparing = None;
         self.stage = Stage::Exporting;
+        // 提示条随导出出现, 之后要不要关由用户决定
+        self.toast_open = true;
 
         self.stopwatch
             .update(cx, |stopwatch, cx| stopwatch.start("导出", cx));
@@ -519,6 +521,8 @@ impl PbixApp {
         if count > 1 {
             self.notice = Some(format!("已导出 {count} 张表，都在 pbix 同目录"));
         }
+        // 结束也留着, 用户点 × 才走
+        self.toast_open = true;
         cx.notify();
     }
 
@@ -613,6 +617,7 @@ impl PbixApp {
                         self.queue.clear();
                         self.queue_pos = 0;
                         self.current_table = None;
+                        self.toast_open = true;
                         finished = true;
                     } else {
                         self.batch_bytes += summary.bytes;
@@ -671,63 +676,57 @@ impl PbixApp {
         (self.rows_done as f64 / self.rows_total as f64 * 100.) as f32
     }
 
-    fn status_line(&self) -> String {
-        match self.stage {
-            Stage::Empty => String::new(),
-            Stage::Loading => "正在读取模型".into(),
-            Stage::Ready => match self.selected_table() {
-                Some(t) => format!(
-                    "{} · {} 行 · 选中 {} 列",
-                    t.name,
-                    count(t.rows),
-                    self.selected_column_count()
-                ),
-                None => "模型里没有可导出的表".into(),
-            },
-            Stage::Exporting => {
-                let nth = self.queue_pos + 1;
-                let of = self.queue.len();
-                let table_name = self
-                    .current_table
-                    .and_then(|ix| self.tables.get(ix))
-                    .map(|t| t.name.clone())
-                    .unwrap_or_default();
+    /// 提示条第一行: 一句话说清现在在干什么。空字符串表示没什么可提示的。
+    fn toast_title(&self) -> String {
+        if self.stage == Stage::Exporting {
+            let name = self
+                .current_table
+                .and_then(|ix| self.tables.get(ix))
+                .map(|t| t.name.clone())
+                .unwrap_or_default();
 
-                if self.cancel_requested {
-                    format!("正在取消 · 已写 {} 行", count(self.rows_done))
-                } else if let Some((column, columns, col_name)) = &self.preparing {
-                    // 建流阶段: 读字典与段索引, 这段没有行数可报, 只能报进度在哪一列
-                    if col_name.is_empty() {
-                        format!(
-                            "导出 {nth}/{of} · {table_name} · 正在准备第 {column}/{columns} 列"
-                        )
-                    } else {
-                        format!(
-                            "导出 {nth}/{of} · {table_name} · 正在准备第 {column}/{columns} 列 {col_name}（读字典、段索引）"
-                        )
-                    }
-                } else if self.segments == 0 {
-                    // 段数要等第一段写完才知道
-                    format!(
-                        "导出 {nth}/{of} · {table_name} · {} / {} 行",
-                        count(self.rows_done),
-                        count(self.rows_total)
-                    )
-                } else {
-                    format!(
-                        "导出 {nth}/{of} · {table_name} · {} / {} 行 · 段 {} / {}",
-                        count(self.rows_done),
-                        count(self.rows_total),
-                        self.segment,
-                        self.segments
-                    )
-                }
+            if self.cancel_requested {
+                format!("正在取消 {name}")
+            } else {
+                format!("正在导出 {name} · {}/{}", self.queue_pos + 1, self.queue.len())
             }
-            Stage::Done => format!(
+        } else if let Some(error) = &self.error {
+            error.clone()
+        } else if let Some(notice) = &self.notice {
+            notice.clone()
+        } else if self.stage == Stage::Done {
+            format!(
                 "已导出 {} 张表 · {}",
                 self.batch_tables,
                 bytes(self.batch_bytes)
-            ),
+            )
+        } else {
+            String::new()
+        }
+    }
+
+    /// 提示条第二行, 只在导出中有内容: 建流报列, 写行报行数。
+    fn toast_detail(&self) -> String {
+        if self.stage != Stage::Exporting {
+            return String::new();
+        }
+
+        if let Some((column, columns, col_name)) = &self.preparing {
+            if col_name.is_empty() {
+                format!("正在准备第 {column}/{columns} 列")
+            } else {
+                format!("正在准备第 {column}/{columns} 列 {col_name}（读字典、段索引）")
+            }
+        } else if self.segments == 0 {
+            format!("{} / {} 行", count(self.rows_done), count(self.rows_total))
+        } else {
+            format!(
+                "{} / {} 行 · 段 {} / {}",
+                count(self.rows_done),
+                count(self.rows_total),
+                self.segment,
+                self.segments
+            )
         }
     }
 }
@@ -895,7 +894,7 @@ impl Render for PbixApp {
         let foreground = cx.theme().foreground;
         let maximized = window.is_maximized();
 
-        div()
+        let mut root = div()
             .id("app-root")
             .flex()
             .flex_col()
@@ -917,7 +916,14 @@ impl Render for PbixApp {
                     .gap_2()
                     .child(self.render_left_card(cx))
                     .child(self.render_right_card(maximized, cx)),
-            )
+            );
+
+        // 提示条是根节点的最后一个子节点, 所以盖在两张卡片之上
+        if self.toast_open && !self.toast_title().is_empty() {
+            root = root.child(self.render_toast(cx));
+        }
+
+        root
     }
 }
 
@@ -965,6 +971,8 @@ impl PbixApp {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     )
+                    // 解析/导出的耗时放这儿: 不占内容区, 也不用等提示条出现
+                    .child(self.stopwatch.clone())
                     .child(
                         Button::new("choose-file")
                             .ghost()
@@ -976,6 +984,50 @@ impl PbixApp {
                     ),
             )
             .child(self.render_table_pane(cx))
+            .child(self.render_left_action(cx))
+    }
+
+    /// 左卡片底部那一个通栏按钮: 平时是"导出", 导出中原地变"取消"。
+    ///
+    /// 按钮和它作用的表列表在同一个容器里, 比原来挂在右侧卡片底边那一小条更像一件事;
+    /// 进度不在这里显示, 交给底部居中的提示条。
+    fn render_left_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let exporting = self.stage == Stage::Exporting;
+
+        let included = self.included_count();
+        let all_have_columns = self
+            .included_indices()
+            .iter()
+            .all(|ix| !self.columns_of(*ix).is_empty());
+        let can_export = (self.stage == Stage::Ready || self.stage == Stage::Done)
+            && included > 0
+            && all_have_columns;
+
+        let button = if exporting {
+            Button::new("cancel")
+                .outline()
+                .w_full()
+                .label(if self.cancel_requested {
+                    "取消中…"
+                } else {
+                    "取消"
+                })
+                .disabled(self.cancel_requested)
+                .on_click(cx.listener(|view, _, _, cx| view.request_cancel(cx)))
+        } else {
+            Button::new("export")
+                .primary()
+                .w_full()
+                .label(match included {
+                    0 => "导出".to_string(),
+                    1 => "导出 CSV".to_string(),
+                    n => format!("导出 {n} 张表"),
+                })
+                .disabled(!can_export)
+                .on_click(cx.listener(|view, _, _, cx| view.export_included(cx)))
+        };
+
+        div().px_3().pt_1().pb_3().child(button)
     }
 
     /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条。
@@ -1046,7 +1098,6 @@ impl PbixApp {
                     .child(self.render_window_buttons(maximized, cx)),
             )
             .child(body)
-            .child(self.render_footer(cx))
     }
 
     /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
@@ -1597,79 +1648,127 @@ impl PbixApp {
             )
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 底部居中的提示条: 进度、结果、失败都落在这里, 只有点 × 才关。
+    fn render_toast(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = cx.theme().popover;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let radius = cx.theme().radius_lg;
+        let hover = cx.theme().muted;
 
-        let busy = self.stage == Stage::Exporting;
-        let included = self.included_count();
-        // 勾了表还不够, 每张勾上的表都要至少有一列
-        let all_have_columns = self
-            .included_indices()
-            .iter()
-            .all(|ix| !self.columns_of(*ix).is_empty());
-        let can_export = (self.stage == Stage::Ready || self.stage == Stage::Done)
-            && included > 0
-            && all_have_columns;
+        let exporting = self.stage == Stage::Exporting;
+        let failed = self.error.is_some();
 
-        let mut left = div().flex().flex_col().flex_1().min_w_0().gap_1();
-        left = left.child(div().text_sm().text_color(muted).child(self.status_line()));
+        let title = self.toast_title();
+        let detail = self.toast_detail();
 
-        if self.stage == Stage::Loading {
-            left = left.child(Progress::new("busy").loading(true).value(0.));
-        } else if busy {
-            // 建流阶段没有行数可算百分比, 用不确定态; 开始写行了再切回真实进度
-            if self.preparing.is_some() {
-                left = left.child(Progress::new("export-prep").loading(true).value(0.));
-            } else {
-                left = left.child(Progress::new("export").value(self.percent()));
-            }
-        }
-
-        if let Some(error) = &self.error {
-            left = left.child(
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(
                 div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if failed {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(cx.theme().danger)
+                            .into_any_element()
+                    } else if exporting {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(cx.theme().success)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(muted)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(title),
+                    ),
             );
-        } else if let Some(notice) = &self.notice {
-            left = left.child(div().text_sm().text_color(muted).child(notice.clone()));
+
+        if exporting {
+            // 建流阶段没有行数可算百分比, 走不确定态, 别画一个假的 0%
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(if self.preparing.is_some() {
+                        Progress::new("toast-prep").loading(true).value(0.)
+                    } else {
+                        Progress::new("toast-progress").value(self.percent())
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(detail),
+                    ),
+            );
         }
 
-        let mut actions = div().flex().items_center().gap_2();
-        if busy {
-            actions = actions.child(
-                Button::new("cancel")
-                    .outline()
-                    .label(if self.cancel_requested { "取消中…" } else { "取消" })
-                    .disabled(self.cancel_requested)
-                    .on_click(cx.listener(|view, _, _, cx| view.request_cancel(cx))),
-            );
-        }
-        actions = actions.child(
-            Button::new("export")
-                .primary()
-                .label(match included {
-                    0 => "导出".to_string(),
-                    1 => "导出 CSV".to_string(),
-                    n => format!("导出 {n} 张表"),
-                })
-                .disabled(!can_export || busy)
-                .on_click(cx.listener(|view, _, _, cx| view.export_included(cx))),
-        );
-
-        div()
+        let close = div()
+            .id("toast-close")
+            .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_6()
-            .px_6()
-            .py_3()
-            .border_t_1()
-            .border_color(border)
-            .child(left)
-            .child(self.stopwatch.clone())
-            .child(actions)
+            .justify_center()
+            .w(px(22.))
+            .h(px(22.))
+            .rounded(px(6.))
+            .text_color(muted)
+            .hover(move |style| style.bg(hover))
+            .child(Icon::new(IconName::Close).xsmall())
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.toast_open = false;
+                cx.notify();
+            }));
+
+        div()
+            .id("toast")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(16.))
+            .flex()
+            .justify_center()
+            // 提示条盖在卡片上, 别让点击落到下面的列表
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .w(px(420.))
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(border)
+                    .bg(surface)
+                    .px_4()
+                    .py_3()
+                    .child(body)
+                    .child(close),
+            )
     }
 }
 
