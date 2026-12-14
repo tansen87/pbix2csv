@@ -539,6 +539,8 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`�
 ```
 
 - 打开文件的入口变成左卡片右上角一个 `folder-open` 图标按钮(带 tooltip), 窗口三键放到右卡片右上角, 都是 26×26、圆角 6 的小按钮;
+- **`pbix2csv` 字标本身也是拖拽区**: 顶栏就 40px 高, 能按住拖的地方越多越顺手, 不用非得瞄准中间那条空白;
+- 关闭按钮 hover 是砖红 `#C4402F` 配米白图标(`danger` / `danger_foreground`), 另外两个仍是中性 hover——三者靠颜色区分, 不靠图标区别;
 - 两处 header 的空白都挂了 `WindowControlArea::Drag`, 中间没有系统标题栏, 拖窗口靠这两条;
 - 卡片 `.rounded(radius_lg).border_1().overflow_hidden()`: 圆角靠 `overflow_hidden` 裁掉里面列表的直角, 否则列表背景会把下面两个圆角顶成方角;
 - 表列表原来那圈 `w_64 / border_r_1` 删掉, 宽度交给左卡片, 竖线由"两张卡片之间的空隙"替代。

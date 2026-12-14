@@ -948,7 +948,16 @@ impl PbixApp {
                     .h_10()
                     .pl_4()
                     .pr_2()
-                    .child(div().text_sm().child("pbix2csv"))
+                    // 字标也算拖拽区: 顶栏这么窄, 能按住拖的地方越多越顺手
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h_full()
+                            .text_sm()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child("pbix2csv"),
+                    )
                     // 空白处也能拖窗口
                     .child(
                         div()
@@ -1177,11 +1186,21 @@ impl PbixApp {
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().muted;
+        // 关闭用红色, 和另外两个区分开; 图标在红底上转成米白, 不然看不见
+        let danger = cx.theme().danger;
+        let danger_fg = cx.theme().danger_foreground;
 
         let button = |id: &'static str,
                       icon: IconName,
                       area: WindowControlArea,
                       cx: &mut Context<Self>| {
+            let is_close = matches!(area, WindowControlArea::Close);
+            let (hover_bg, hover_fg) = if is_close {
+                (danger, danger_fg)
+            } else {
+                (hover, muted)
+            };
+
             let mut el = div()
                 .id(id)
                 .flex()
@@ -1192,7 +1211,7 @@ impl PbixApp {
                 .rounded(px(6.))
                 .text_color(muted)
                 .window_control_area(area)
-                .hover(move |style| style.bg(hover))
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
                 .child(Icon::new(icon).xsmall());
 
             el = match area {

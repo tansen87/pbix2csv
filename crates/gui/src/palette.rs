@@ -34,6 +34,12 @@ pub fn apply(cx: &mut App) {
         theme.scrollbar_thumb = rgb(0xd3cbba).into();
         theme.scrollbar_thumb_hover = rgb(0xb9af9b).into();
 
+        // 红也用砖红, 别用系统那种艳红; 关闭按钮 hover 和错误文字共用它
+        theme.danger = rgb(0xc4402f).into();
+        theme.danger_hover = rgb(0xd04c39).into();
+        theme.danger_active = rgb(0xa8362a).into();
+        theme.danger_foreground = rgb(0xfaf8f3).into();
+
         // 卡片用 10, 里面的按钮/输入框用 8
         theme.radius = px(8.);
         theme.radius_lg = px(10.);
