@@ -986,13 +986,11 @@ impl PbixApp {
             .child(self.render_table_pane(cx))
     }
 
-    /// 右下角那一颗浮动按钮: 平时是"导出", 导出中原地变"取消"。
+    /// 标题行里的导出按钮, 紧挨着"CSV 怎么写出来"那个设置按钮的右边。
     ///
-    /// 两张卡片都不再有工具条, 内容一律到底; 按钮浮在列清单之上, 所以列表要留出
-    /// 底部避让空间(`COLUMN_LIST_BOTTOM_PAD`), 否则最后几行会被它压住。
+    /// 平时是"导出", 导出中原地变"取消"; 进度不在这里, 交给底部提示条。
     fn render_export_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let exporting = self.stage == Stage::Exporting;
-        let radius = px(999.);
 
         let included = self.included_count();
         let all_have_columns = self
@@ -1003,10 +1001,10 @@ impl PbixApp {
             && included > 0
             && all_have_columns;
 
-        let button = if exporting {
+        if exporting {
             Button::new("cancel")
                 .outline()
-                .rounded(radius)
+                .small()
                 .label(if self.cancel_requested {
                     "取消中…"
                 } else {
@@ -1014,10 +1012,11 @@ impl PbixApp {
                 })
                 .disabled(self.cancel_requested)
                 .on_click(cx.listener(|view, _, _, cx| view.request_cancel(cx)))
+                .into_any_element()
         } else {
             Button::new("export")
                 .primary()
-                .rounded(radius)
+                .small()
                 .label(match included {
                     0 => "导出".to_string(),
                     1 => "导出 CSV".to_string(),
@@ -1025,23 +1024,8 @@ impl PbixApp {
                 })
                 .disabled(!can_export)
                 .on_click(cx.listener(|view, _, _, cx| view.export_included(cx)))
-        };
-
-        div()
-            .absolute()
-            .right(px(16.))
-            .bottom(px(16.))
-            .rounded(radius)
-            // 浮在列表上, 给一层和提示条同款的阴影
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.12))
-                    .blur_radius(px(8.))
-                    .spread_radius(px(-3.)),
-                BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
-                    .blur_radius(px(3.))
-                    .spread_radius(px(-3.)),
-            ])
-            .child(button)
+                .into_any_element()
+        }
     }
 
     /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条。
@@ -1071,13 +1055,6 @@ impl PbixApp {
                 .child(self.render_column_pane(cx))
                 .into_any_element()
         };
-
-        let mut content = div().relative().flex().flex_col().flex_1().min_h_0().child(body);
-
-        // 浮按钮只在一张表真正打开之后出现; 空状态上放一颗禁用按钮只是噪音
-        if self.file.is_some() {
-            content = content.child(self.render_export_action(cx));
-        }
 
         div()
             .flex()
@@ -1116,9 +1093,11 @@ impl PbixApp {
                             ),
                     )
                     .child(self.render_export_settings(cx))
+                    // 导出紧挨在"CSV 怎么写出来"右边, 再往右才是窗口按钮
+                    .child(self.render_export_action(cx))
                     .child(self.render_window_buttons(maximized, cx)),
             )
-            .child(content)
+            .child(body)
     }
 
     /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
@@ -1645,9 +1624,6 @@ impl PbixApp {
                     .child("选中一张表后在这里挑列"),
             );
         }
-
-        // 右下角那颗浮按钮会压住列表尾部, 留出避让高度, 最后一行才能滚到它上面
-        rows = rows.child(div().h(px(56.)));
 
         div()
             .flex()
