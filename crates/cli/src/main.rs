@@ -375,6 +375,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 }),
                 limit,
                 include_hidden,
+                cancel: None,
                 csv: csv_opts,
             };
 
@@ -391,7 +392,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tbl,
                 &opts,
                 &mut counter,
-                |rows, seg| {
+                |rows, seg, _segs| {
                     if last_print.elapsed().as_millis() >= 1000 {
                         let secs = started.elapsed().as_secs_f64().max(0.001);
                         eprintln!(

@@ -1,18 +1,21 @@
 //! 主界面。
 //!
-//! 一个窗口做一件事: 选 pbix → 选表 → 选输出 → 导出。
-//! 所有耗时操作都通过 `worker` 发出去, 这里只维护"当前处于哪个阶段"和"要显示什么"。
+//! 一个窗口做一件事: 选 pbix → 选表与列 → 导出。所有耗时操作都交给 `worker` 线程,
+//! 这里只维护阶段状态和要显示的内容。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::Sizable;
 use gpui_kit::*;
+use serde::{Deserialize, Serialize};
 
 use crate::worker::{Command, Event, ExportSummary, TableView, Worker};
 
@@ -28,39 +31,178 @@ enum Stage {
     Done,
 }
 
+/// 跨会话记住的东西。路径存不了时静默跳过, 不让它影响主流程。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Settings {
+    last_dir: Option<PathBuf>,
+    include_hidden: bool,
+}
+
+impl Settings {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA")
+            .map(|dir| PathBuf::from(dir).join("pbix2csv").join("settings.json"))
+    }
+
+    fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
 pub struct PbixApp {
     worker: Arc<Worker>,
+    settings: Settings,
     file: Option<PathBuf>,
     tables: Vec<TableView>,
     selected: Option<usize>,
-    out: Option<PathBuf>,
+    /// 与 `tables[i].columns` 对齐的勾选状态
+    choice: Vec<Vec<bool>>,
     stage: Stage,
     rows_done: u64,
     rows_total: u64,
+    segment: usize,
+    segments: usize,
     summary: Option<ExportSummary>,
     error: Option<String>,
+    /// 一次性提示（例如"已取消"），下次操作时清掉
+    notice: Option<String>,
+    cancel: Arc<AtomicBool>,
+    cancel_requested: bool,
     polling: bool,
+    _window_closed: Subscription,
 }
 
 impl PbixApp {
-    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 关掉最后一个窗口就退出进程, 否则窗口没了进程还挂在任务栏里
+        let window_closed = cx.on_window_closed(|cx, _| cx.quit());
+
         Self {
             worker: Arc::new(Worker::spawn()),
+            settings: Settings::load(),
             file: None,
             tables: Vec::new(),
             selected: None,
-            out: None,
+            choice: Vec::new(),
             stage: Stage::Empty,
             rows_done: 0,
             rows_total: 0,
+            segment: 0,
+            segments: 0,
             summary: None,
             error: None,
+            notice: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            cancel_requested: false,
             polling: false,
+            _window_closed: window_closed,
         }
     }
 
     fn selected_table(&self) -> Option<&TableView> {
         self.selected.and_then(|ix| self.tables.get(ix))
+    }
+
+    fn visible_columns(&self, table_ix: usize) -> Vec<(usize, ColumnRow)> {
+        let Some(table) = self.tables.get(table_ix) else {
+            return Vec::new();
+        };
+        table
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| self.settings.include_hidden || !c.hidden)
+            .map(|(ix, c)| {
+                (
+                    ix,
+                    ColumnRow {
+                        name: c.name.clone(),
+                        ty: c.ty.clone(),
+                        hidden: c.hidden,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    fn selected_column_count(&self) -> usize {
+        let Some(ix) = self.selected else {
+            return 0;
+        };
+        let visible: Vec<usize> = self
+            .visible_columns(ix)
+            .into_iter()
+            .map(|(col, _)| col)
+            .collect();
+        self.choice
+            .get(ix)
+            .map(|flags| {
+                visible
+                    .iter()
+                    .filter(|&&col| flags.get(col).copied().unwrap_or(false))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn select_all_columns(&mut self, value: bool, cx: &mut Context<Self>) {
+        let Some(table_ix) = self.selected else {
+            return;
+        };
+        let cols: Vec<usize> = self
+            .visible_columns(table_ix)
+            .into_iter()
+            .map(|(col, _)| col)
+            .collect();
+        if let Some(flags) = self.choice.get_mut(table_ix) {
+            for col in cols {
+                if let Some(slot) = flags.get_mut(col) {
+                    *slot = value;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_column(&mut self, table_ix: usize, col: usize, value: bool, cx: &mut Context<Self>) {
+        if let Some(flags) = self.choice.get_mut(table_ix) {
+            if let Some(slot) = flags.get_mut(col) {
+                *slot = value;
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_hidden(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.include_hidden = value;
+        self.settings.save();
+        if let Some(table_ix) = self.selected {
+            let width = self.tables.get(table_ix).map(|t| t.columns.len()).unwrap_or(0);
+            if let Some(flags) = self.choice.get_mut(table_ix) {
+                if flags.len() < width {
+                    flags.resize(width, true);
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -82,14 +224,24 @@ impl PbixApp {
     }
 
     fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if let Some(dir) = path.parent() {
+            self.settings.last_dir = Some(dir.to_path_buf());
+            self.settings.save();
+        }
+
         self.file = Some(path.clone());
         self.tables.clear();
         self.selected = None;
-        self.out = None;
+        self.choice.clear();
         self.summary = None;
         self.error = None;
+        self.notice = None;
         self.rows_done = 0;
         self.rows_total = 0;
+        self.segment = 0;
+        self.segments = 0;
+        self.cancel_requested = false;
+        self.cancel = Arc::new(AtomicBool::new(false));
         self.stage = Stage::Loading;
 
         self.worker.send(Command::Open(path));
@@ -104,10 +256,10 @@ impl PbixApp {
         let table_name = table.name.clone();
 
         let directory = self
-            .file
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
+            .settings
+            .last_dir
+            .clone()
+            .or_else(|| self.file.as_deref().and_then(Path::parent).map(Path::to_path_buf))
             .unwrap_or_default();
         let suggested = format!("{}.csv", safe_file_stem(&table_name));
 
@@ -121,15 +273,61 @@ impl PbixApp {
     }
 
     fn export(&mut self, table: String, out: PathBuf, cx: &mut Context<Self>) {
-        self.out = Some(out.clone());
+        let Some(table_ix) = self.selected else {
+            return;
+        };
+
+        let columns: Vec<String> = self
+            .visible_columns(table_ix)
+            .into_iter()
+            .filter(|(col, _)| {
+                self.choice
+                    .get(table_ix)
+                    .and_then(|flags| flags.get(*col))
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|(_, row)| row.name)
+            .collect();
+
+        if columns.is_empty() {
+            self.error = Some("至少选一列".into());
+            cx.notify();
+            return;
+        }
+
+        if let Some(dir) = out.parent() {
+            self.settings.last_dir = Some(dir.to_path_buf());
+            self.settings.save();
+        }
+
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_requested = false;
         self.summary = None;
         self.error = None;
+        self.notice = None;
         self.rows_done = 0;
         self.rows_total = self.selected_table().map(|t| t.rows).unwrap_or(0);
+        self.segment = 0;
+        self.segments = 0;
         self.stage = Stage::Exporting;
 
-        self.worker.send(Command::Export { table, out });
+        self.worker.send(Command::Export {
+            table,
+            columns,
+            out,
+            cancel: self.cancel.clone(),
+        });
         self.start_polling(cx);
+        cx.notify();
+    }
+
+    fn request_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.stage != Stage::Exporting {
+            return;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel_requested = true;
         cx.notify();
     }
 
@@ -169,21 +367,42 @@ impl PbixApp {
         for event in events {
             match event {
                 Event::Opened(tables) => {
+                    self.choice = tables
+                        .iter()
+                        .map(|t| vec![true; t.columns.len()])
+                        .collect();
                     self.tables = tables;
                     self.selected = if self.tables.is_empty() { None } else { Some(0) };
                     self.stage = Stage::Ready;
                     finished = true;
                 }
-                Event::Progress { rows, total } => {
+                Event::Progress {
+                    rows,
+                    total,
+                    segment,
+                    segments,
+                } => {
                     self.rows_done = rows;
                     if total > 0 {
                         self.rows_total = total;
                     }
+                    self.segment = segment;
+                    self.segments = segments;
                 }
                 Event::Exported(summary) => {
-                    self.rows_done = summary.rows;
-                    self.summary = Some(summary);
-                    self.stage = Stage::Done;
+                    if summary.cancelled {
+                        // 半截文件没有任何价值, 直接删掉, 免得被当成结果
+                        let _ = std::fs::remove_file(&summary.out);
+                        self.rows_done = 0;
+                        self.stage = Stage::Ready;
+                        self.error = None;
+                        self.summary = None;
+                        self.notice = Some("已取消，未完成的文件已删除".into());
+                    } else {
+                        self.rows_done = summary.rows;
+                        self.summary = Some(summary);
+                        self.stage = Stage::Done;
+                    }
                     finished = true;
                 }
                 Event::Failed { stage, message } => {
@@ -200,6 +419,7 @@ impl PbixApp {
 
         if finished {
             self.polling = false;
+            self.cancel_requested = false;
         }
         cx.notify();
         finished
@@ -214,27 +434,39 @@ impl PbixApp {
 
     fn status_line(&self) -> String {
         match self.stage {
-            Stage::Empty => "选择一个 .pbix 文件开始".into(),
-            Stage::Loading => "正在解压并读取模型…".into(),
+            Stage::Empty => String::new(),
+            Stage::Loading => "正在读取模型".into(),
             Stage::Ready => match self.selected_table() {
-                Some(t) => format!("{} · {} 行 × {} 列", t.name, count(t.rows), t.columns.len()),
+                Some(t) => format!(
+                    "{} · {} 行 · 选中 {} 列",
+                    t.name,
+                    count(t.rows),
+                    self.selected_column_count()
+                ),
                 None => "模型里没有可导出的表".into(),
             },
-            Stage::Exporting => format!(
-                "正在导出 {} / {} 行",
-                count(self.rows_done),
-                count(self.rows_total)
-            ),
+            Stage::Exporting => {
+                if self.cancel_requested {
+                    format!("正在取消 · 已写 {} 行", count(self.rows_done))
+                } else if self.segments == 0 {
+                    // 还在建流, 段数要等第一段写完才知道
+                    format!("{} / {} 行", count(self.rows_done), count(self.rows_total))
+                } else {
+                    format!(
+                        "{} / {} 行 · 段 {} / {}",
+                        count(self.rows_done),
+                        count(self.rows_total),
+                        self.segment,
+                        self.segments
+                    )
+                }
+            }
             Stage::Done => match &self.summary {
                 Some(s) => format!(
-                    "已写出 {} 行 · {} · {:.1} 秒 → {}",
+                    "已写出 {} 行 · {} · {:.1} 秒",
                     count(s.rows),
                     bytes(s.bytes),
-                    s.elapsed.as_secs_f64(),
-                    s.out
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                    s.elapsed.as_secs_f64()
                 ),
                 None => "导出完成".into(),
             },
@@ -242,111 +474,145 @@ impl PbixApp {
     }
 }
 
+/// 列行渲染用的轻量快照。
+struct ColumnRow {
+    name: String,
+    ty: String,
+    hidden: bool,
+}
+
 impl Render for PbixApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
 
+        let body = if self.file.is_none() {
+            div().flex().flex_1().min_h_0().child(self.render_empty_state(cx)).into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_table_pane(cx))
+                .child(self.render_column_pane(cx))
+                .into_any_element()
+        };
+
         div()
+            .id("app-root")
             .flex()
             .flex_col()
             .size_full()
             .bg(background)
             .text_color(foreground)
-            .child(self.render_header(cx))
-            .child(self.render_body(cx))
+            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                if let Some(path) = paths.0.iter().find(|p| is_pbix(p)) {
+                    view.load(path.clone(), cx);
+                }
+            }))
+            .child(self.render_toolbar(cx))
+            .child(body)
             .child(self.render_footer(cx))
     }
 }
 
 impl PbixApp {
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_6()
-            .py_4()
-            .border_b_1()
-            .border_color(border)
-            .child(div().text_xl().child("pbix2csv"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("把本地 .pbix 里的表原样导出成 CSV"),
-            )
-    }
-
-    fn render_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .px_6()
-            .py_4()
-            .child(self.render_file_row(cx))
-            .child(self.render_tables(cx))
-            .child(self.render_columns(cx))
-    }
-
-    fn render_file_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+
         let path_text = match &self.file {
             Some(path) => path.display().to_string(),
-            None => "尚未选择".into(),
+            None => "未选择文件".into(),
         };
 
-        div()
+        let mut bar = div()
             .flex()
             .items_center()
-            .gap_3()
-            .child(div().w_20().text_sm().text_color(muted).child("文件"))
+            .gap_4()
+            .px_6()
+            .h_12()
+            .border_b_1()
+            .border_color(border)
+            .child(div().text_base().child("pbix2csv"))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_sm()
+                    .text_color(muted)
                     .child(path_text),
-            )
-            .child(
+            );
+
+        if self.file.is_some() {
+            bar = bar.child(
                 Button::new("choose-file")
                     .outline()
                     .small()
                     .label("选择…")
                     .disabled(self.stage == Stage::Loading || self.stage == Stage::Exporting)
                     .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+            );
+        }
+
+        bar
+    }
+
+    fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+
+        div()
+            .id("drop-zone")
+            .flex()
+            .flex_1()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(muted.opacity(0.06))
+            })
+            .child(div().text_base().child("拖入 .pbix 文件"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("只解析本地文件，不上传"),
+            )
+            .child(
+                div().pt_2().child(
+                    Button::new("choose-file-empty")
+                        .primary()
+                        .label("选择文件")
+                        .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+                ),
             )
     }
 
-    fn render_tables(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted_foreground;
+    fn render_table_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
 
         let mut list = div().flex().flex_col().gap_1();
         if self.tables.is_empty() {
             list = list.child(div().px_3().py_2().text_sm().text_color(muted).child(
                 if self.stage == Stage::Loading {
-                    "正在读取…"
+                    "正在读取"
                 } else {
-                    "选择 .pbix 文件后在此列出表"
+                    "没有可导出的表"
                 },
             ));
         }
+
         for (ix, table) in self.tables.iter().enumerate() {
             let selected = self.selected == Some(ix);
             let mut row = div()
                 .id(("table-row", ix))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
+                .flex_col()
+                .gap_1()
                 .px_3()
                 .py_2()
                 .rounded(cx.theme().radius)
@@ -359,9 +625,9 @@ impl PbixApp {
                 .child(div().text_sm().child(table.name.clone()))
                 .child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted)
-                        .child(format!("{} 行 × {} 列", count(table.rows), table.columns.len())),
+                        .child(format!("{} 行 · {} 列", count(table.rows), table.columns.len())),
                 );
 
             if selected {
@@ -373,81 +639,160 @@ impl PbixApp {
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .h_40()
-            .child(div().text_sm().text_color(muted).child("表"))
+            .w_64()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border)
             .child(
                 div()
-                    .id("tables-scroll")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .h_10()
+                    .child(div().text_xs().text_color(muted).child("表")),
+            )
+            .child(
+                div()
+                    .id("table-list")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .border_1()
-                    .border_color(border)
-                    .rounded(cx.theme().radius)
-                    .p_1()
+                    .px_2()
+                    .pb_2()
                     .child(list),
             )
     }
 
-    fn render_columns(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_column_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let border = cx.theme().border;
+        let radius = cx.theme().radius;
+
+        let table_ix = self.selected;
+        let visible = table_ix.map(|ix| self.visible_columns(ix)).unwrap_or_default();
+        let total = visible.len();
+        let picked = self.selected_column_count();
+        let can_toggle = self.stage != Stage::Exporting;
+
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_6()
+            .h_10()
+            .child(div().text_xs().text_color(muted).child("列"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("已选 {picked} / {total}")),
+            )
+            .child(div().flex_1())
+            .child(
+                Checkbox::new("show-hidden")
+                    .small()
+                    .checked(self.settings.include_hidden)
+                    .label("隐藏列")
+                    .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                        view.toggle_hidden(*checked, cx);
+                    })),
+            );
+
+        if can_toggle && table_ix.is_some() {
+            header = header
+                .child(
+                    Button::new("select-all")
+                        .ghost()
+                        .xsmall()
+                        .label("全选")
+                        .on_click(cx.listener(|view, _, _, cx| view.select_all_columns(true, cx))),
+                )
+                .child(
+                    Button::new("select-none")
+                        .ghost()
+                        .xsmall()
+                        .label("全不选")
+                        .on_click(cx.listener(|view, _, _, cx| view.select_all_columns(false, cx))),
+                );
+        }
 
         let mut rows = div().flex().flex_col();
-        if self.selected_table().is_none() {
+        for (col_ix, col) in &visible {
+            let col_ix = *col_ix;
+            let checked = table_ix
+                .and_then(|t| self.choice.get(t).and_then(|flags| flags.get(col_ix)).copied())
+                .unwrap_or(false);
+            let tix = table_ix.unwrap_or(0);
+
+            let row = div()
+                .id(("column-row", col_ix))
+                .flex()
+                .items_center()
+                .gap_3()
+                .h_8()
+                .px_6()
+                .hover(|style| style.bg(cx.theme().muted))
+                .child(
+                    Checkbox::new(("column-check", col_ix))
+                        .checked(checked)
+                        .disabled(!can_toggle)
+                        .on_click(cx.listener(move |view, value: &bool, _, cx| {
+                            view.toggle_column(tix, col_ix, *value, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(col.name.clone()),
+                )
+                .child(
+                    div()
+                        .w_20()
+                        .text_right()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(col.ty.clone()),
+                )
+                .child(div().w_8().text_xs().text_color(muted).child(if col.hidden {
+                    "隐藏"
+                } else {
+                    ""
+                }));
+
+            rows = rows.child(row);
+        }
+
+        if visible.is_empty() {
             rows = rows.child(
                 div()
-                    .px_3()
+                    .px_6()
                     .py_2()
                     .text_sm()
                     .text_color(muted)
-                    .child("选中一张表后在此列出列"),
+                    .child("选中一张表后在这里挑列"),
             );
-        }
-        if let Some(table) = self.selected_table() {
-            for (ix, column) in table.columns.iter().enumerate() {
-                rows = rows.child(
-                    div()
-                        .id(("column-row", ix))
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .px_3()
-                        .py_1()
-                        .child(div().flex_1().min_w_0().truncate().text_sm().child(column.name.clone()))
-                        .child(div().text_xs().text_color(muted).child(column.ty.clone()))
-                        .child(
-                            div()
-                                .w_10()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(if column.hidden { "隐藏" } else { "" }),
-                        ),
-                );
-            }
         }
 
         div()
             .flex()
             .flex_col()
             .flex_1()
-            .min_h_0()
-            .gap_2()
-            .child(div().text_sm().text_color(muted).child("列"))
+            .min_w_0()
+            .rounded(radius)
+            .child(header)
             .child(
                 div()
-                    .id("columns-scroll")
+                    .id("column-list")
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .border_1()
-                    .border_color(border)
-                    .rounded(cx.theme().radius)
                     .child(rows),
             )
     }
@@ -456,14 +801,16 @@ impl PbixApp {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
-        let can_export = self.stage == Stage::Ready || self.stage == Stage::Done;
+        let busy = self.stage == Stage::Exporting;
+        let can_export = (self.stage == Stage::Ready || self.stage == Stage::Done)
+            && self.selected_column_count() > 0;
 
         let mut left = div().flex().flex_col().flex_1().min_w_0().gap_1();
         left = left.child(div().text_sm().text_color(muted).child(self.status_line()));
 
         if self.stage == Stage::Loading {
             left = left.child(Progress::new("busy").loading(true).value(0.));
-        } else if self.stage == Stage::Exporting {
+        } else if busy {
             left = left.child(Progress::new("export").value(self.percent()));
         }
 
@@ -474,25 +821,45 @@ impl PbixApp {
                     .text_color(cx.theme().danger)
                     .child(error.clone()),
             );
+        } else if let Some(notice) = &self.notice {
+            left = left.child(div().text_sm().text_color(muted).child(notice.clone()));
         }
+
+        let mut actions = div().flex().items_center().gap_2();
+        if busy {
+            actions = actions.child(
+                Button::new("cancel")
+                    .outline()
+                    .label(if self.cancel_requested { "取消中…" } else { "取消" })
+                    .disabled(self.cancel_requested)
+                    .on_click(cx.listener(|view, _, _, cx| view.request_cancel(cx))),
+            );
+        }
+        actions = actions.child(
+            Button::new("export")
+                .primary()
+                .label("导出 CSV…")
+                .disabled(!can_export || busy)
+                .on_click(cx.listener(|view, _, _, cx| view.choose_output(cx))),
+        );
 
         div()
             .flex()
             .items_center()
-            .gap_4()
+            .gap_6()
             .px_6()
-            .py_4()
+            .py_3()
             .border_t_1()
             .border_color(border)
             .child(left)
-            .child(
-                Button::new("export")
-                    .primary()
-                    .label("导出 CSV…")
-                    .disabled(!can_export)
-                    .on_click(cx.listener(|view, _, _, cx| view.choose_output(cx))),
-            )
+            .child(actions)
     }
+}
+
+fn is_pbix(path: &Path) -> bool {
+    path.extension()
+        .map(|ext| ext.eq_ignore_ascii_case("pbix"))
+        .unwrap_or(false)
 }
 
 fn count(value: u64) -> String {

@@ -6,6 +6,8 @@
 //! `.idf` 是段顺序排列的，这里用游标按需取段，不预先把整个文件切成结构体。
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::abf::Abf;
@@ -26,6 +28,8 @@ pub struct ExportOptions {
     pub limit: Option<u64>,
     /// 连隐藏列一起导
     pub include_hidden: bool,
+    /// 置位后在下个段边界停下；已经写出的部分留给调用方处理（通常是删掉）
+    pub cancel: Option<Arc<AtomicBool>>,
     pub csv: CsvOptions,
 }
 
@@ -33,6 +37,8 @@ pub struct ExportOptions {
 pub struct ExportStats {
     pub rows: u64,
     pub segments: usize,
+    /// 因为取消而提前结束；此时 CSV 是不完整的
+    pub cancelled: bool,
     /// 建流（读字典、解析 idfmeta）耗时
     pub build_elapsed: Duration,
     /// 真正的解码 + 写盘耗时
@@ -158,13 +164,15 @@ impl<'a> ColumnStream<'a> {
 }
 
 /// 把一张表流式写成 CSV。
+///
+/// `progress(已写行数, 已完成段数, 总段数)` 在每个段边界调用一次。
 pub fn export_table<W: Write>(
     abf: &Abf,
     data: &[u8],
     table: &TableInfo,
     opts: &ExportOptions,
     out: W,
-    mut progress: impl FnMut(u64, usize),
+    mut progress: impl FnMut(u64, usize, usize),
 ) -> Result<ExportStats> {
     let build_started = Instant::now();
 
@@ -195,11 +203,22 @@ pub fn export_table<W: Write>(
         }
     }
 
-    // 2) 建流
-    let mut streams: Vec<ColumnStream> = wanted
-        .iter()
-        .map(|c| ColumnStream::build(abf, data, c))
-        .collect::<Result<_>>()?;
+    // 2) 建流（读字典可能很慢, 所以逐列检查取消, 别让用户等到全部解完）
+    let mut streams: Vec<ColumnStream> = Vec::with_capacity(wanted.len());
+    for col in &wanted {
+        if let Some(flag) = &opts.cancel {
+            if flag.load(Ordering::Relaxed) {
+                return Ok(ExportStats {
+                    rows: 0,
+                    segments: 0,
+                    cancelled: true,
+                    build_elapsed: build_started.elapsed(),
+                    elapsed: Duration::ZERO,
+                });
+            }
+        }
+        streams.push(ColumnStream::build(abf, data, col)?);
+    }
 
     // 3) 段数必须一致，否则行会错位
     let seg_count = streams[0].segment_count();
@@ -224,8 +243,16 @@ pub fn export_table<W: Write>(
 
     let mut rows: u64 = 0;
     let limit = opts.limit.unwrap_or(u64::MAX);
+    let mut cancelled = false;
 
     'outer: for s in 0..seg_count {
+        if let Some(flag) = &opts.cancel {
+            if flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                break 'outer;
+            }
+        }
+
         let mut segment: Vec<Vec<Option<String>>> = Vec::with_capacity(streams.len());
         for st in &mut streams {
             match st.next_segment()? {
@@ -257,7 +284,7 @@ pub fn export_table<W: Write>(
             rows += 1;
         }
 
-        progress(rows, s + 1);
+        progress(rows, s + 1, seg_count);
     }
 
     sink.flush()?;
@@ -265,6 +292,7 @@ pub fn export_table<W: Write>(
     Ok(ExportStats {
         rows,
         segments: seg_count,
+        cancelled,
         build_elapsed,
         elapsed: started.elapsed(),
     })

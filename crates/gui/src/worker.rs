@@ -4,6 +4,7 @@
 //! 主线程只做渲染。线程里持有已加载的模型, 所以"先预览表再导出"不会重复解压。
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -38,17 +39,28 @@ pub struct ExportSummary {
     pub bytes: u64,
     pub elapsed: Duration,
     pub out: PathBuf,
+    pub cancelled: bool,
 }
 
 pub enum Command {
     Open(PathBuf),
-    Export { table: String, out: PathBuf },
+    Export {
+        table: String,
+        columns: Vec<String>,
+        out: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
 }
 
 pub enum Event {
     Opened(Vec<TableView>),
-    /// 已写出的行数与该表总行数
-    Progress { rows: u64, total: u64 },
+    /// 已写出的行数、该表总行数、当前段 / 总段数
+    Progress {
+        rows: u64,
+        total: u64,
+        segment: usize,
+        segments: usize,
+    },
     Exported(ExportSummary),
     Failed { stage: &'static str, message: String },
 }
@@ -138,7 +150,12 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
                 }
             },
 
-            Command::Export { table, out } => {
+            Command::Export {
+                table,
+                columns,
+                out,
+                cancel,
+            } => {
                 let Some(state) = loaded.as_ref() else {
                     let _ = events.send(Event::Failed {
                         stage: "导出",
@@ -147,7 +164,7 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
                     continue;
                 };
 
-                match export(state, &table, &out, &events) {
+                match export(state, &table, columns, &out, cancel, &events) {
                     Ok(summary) => {
                         let _ = events.send(Event::Exported(summary));
                     }
@@ -182,7 +199,9 @@ fn open(path: &PathBuf) -> Result<Loaded, String> {
 fn export(
     state: &Loaded,
     table: &str,
+    columns: Vec<String>,
     out: &PathBuf,
+    cancel: Arc<AtomicBool>,
     events: &Sender<Event>,
 ) -> Result<ExportSummary, String> {
     let abf = Abf::parse(state.data.as_slice()).map_err(|e| e.to_string())?;
@@ -200,14 +219,20 @@ fn export(
     let writer = std::io::BufWriter::with_capacity(4 << 20, file);
 
     let started = Instant::now();
-    let mut progress = |rows: u64, _segments: usize| {
-        let _ = events.send(Event::Progress { rows, total });
+    let mut progress = |rows: u64, segment: usize, segments: usize| {
+        let _ = events.send(Event::Progress {
+            rows,
+            total,
+            segment,
+            segments,
+        });
     };
 
     let options = ExportOptions {
-        columns: None,
+        columns: Some(columns),
         limit: None,
         include_hidden: false,
+        cancel: Some(cancel),
         csv: CsvOptions::default(),
     };
 
@@ -228,5 +253,6 @@ fn export(
         bytes,
         elapsed: started.elapsed(),
         out: out.clone(),
+        cancelled: stats.cancelled,
     })
 }

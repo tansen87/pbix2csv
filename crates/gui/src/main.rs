@@ -16,9 +16,17 @@ fn main() {
             gpui_kit::init(cx);
 
             let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(220.), px(140.)),
+                    size: size(px(1000.), px(680.)),
+                })),
+                window_min_size: Some(size(px(760.), px(460.))),
+                // 系统标题栏: 最小化 / 最大化 / 关闭都交给 Windows 自己画
+                window_decorations: Some(WindowDecorations::Server),
                 titlebar: Some(TitlebarOptions {
                     title: Some("pbix2csv".into()),
-                    ..Default::default()
+                    appears_transparent: false,
+                    traffic_light_position: None,
                 }),
                 ..Default::default()
             };

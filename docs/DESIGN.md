@@ -397,12 +397,26 @@ crates/gui/src/
 
 ### 10.5 几个容易踩的点(都是实测踩过的)
 
+- **关掉窗口进程不退**: `application().run` 之后, 窗口消失不代表进程退出, 任务栏会留下一个没有窗口的进程. 必须在 `new` 里注册 `cx.on_window_closed(|cx, _| cx.quit())` 并把返回的 `Subscription` 存住.
+- **`window_decorations` 要显式写成 `Server`**: 系统标题栏(最小化 / 最大化 / 关闭)才由 Windows 自己画. 顺带把 `window_min_size` 设成 760×460, 否则拖窄之后列名会被挤没.
 - **gpui-fast 后端不要开**: 它是 `gpui-kit` 的一个 feature, 但实测(截图对比)在本项目里 `cx.notify()` 之后窗口不重绘——界面一直停在初始状态, 而在默认后端下正常. 排查时靠日志确认 `Opened` 事件已到达, 才定位到是渲染层没刷.
-- **`overflow_y_scroll()` 属于 `StatefulInteractiveElement`**, 必须先在 `div()` 上给 `.id(...)`, 否则报"no method named overflow_y_scroll".
+- **`overflow_y_scroll()` / `on_drop()` / `drag_over()` 都属于 `StatefulInteractiveElement`**, 必须先在 `div()` 上给 `.id(...)`, 否则报 "no method named ...".
 - **`Sizable` / `Disableable` 不在同一层**: `.small()` 来自 `gpui_kit::component::Sizable`, `.disabled()` 来自 `gpui_kit::base::Disableable`, 两个都得显式 `use`.
+- **没有 `.when()`**: `gpui_kit::component` 的 `StyledExt` 才提供, 直接用 glob 导入时拿不到; 简单条件就用 `if` 拼 `div`.
 - **`cx.prompt_for_paths` 返回 oneshot**, 要在 `cx.spawn` 里 `rx.await`, 结果形如 `Ok(Ok(Some(paths)))`; Windows 上自定义的 `prompt` 文案会变成对话框主按钮的文字.
 - **debug 构建别用来测大文件**: 字典解码在 debug 下慢一到两个数量级, `big.pbix` 会几分钟都不出第一行——看起来像卡死, 其实是没优化.
 - **改带中文的源码不要用 PowerShell 的 `Set-Content`**, 会把 UTF-8 读成 GBK 再写回去, 注释直接变乱码(这次又把 `Cargo.toml` 的 description 弄坏过一回).
+
+### 10.6 S9.1 补的四件事
+
+| 能力 | 实现 |
+|---|---|
+| **取消** | `ExportOptions.cancel: Option<Arc<AtomicBool>>`; 段边界检查一次, **建流阶段逐列检查**(否则读字典的几十秒里点取消没反应). 取消后返回 `cancelled: true`, GUI 直接删掉半截文件 |
+| **拖入** | 根节点 `.on_drop::<ExternalPaths>` + `drag_over` 高亮; 只接受 `.pbix`, 其他文件忽略 |
+| **选列** | 每列一个 `Checkbox`, 状态是与 `table.columns` 等长的 `Vec<bool>`; 表头有"全选 / 全不选"和"已选 n / m"; 导出时把勾中的列名交给 `ExportOptions.columns` |
+| **持久化** | `%APPDATA%\pbix2csv\settings.json`, 存 `last_dir` 和 `include_hidden`; 选文件、选输出目录、切隐藏列时各写一次. 没有存窗口位置——gpui 当前版本没有稳定的退出钩子来读 bounds |
+
+**界面结构**改成主从两栏: 左侧表列表(固定 256 宽), 右侧列清单(占剩余宽度, 表头一行放筛选与批量操作), 顶部工具栏只有标题、路径和一个"选择…", 底部状态栏 + `取消` / `导出 CSV…`. 空状态没有边框盒子, 只有一句说明、一句"只解析本地文件，不上传"和一个主按钮; 整个窗口都是放置区.
 
 ---
 
