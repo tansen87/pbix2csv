@@ -1,0 +1,265 @@
+//! 流式导出（S7）：按 VertiPaq 段推进，一边解码一边写 CSV。
+//!
+//! 关键约束：**一次只持有一个段的所有列**。段大小由引擎决定（大样本约 2 MiB
+//! 解压后百万行量级），所以峰值内存与表总行数无关。
+//!
+//! `.idf` 是段顺序排列的，这里用游标按需取段，不预先把整个文件切成结构体。
+
+use std::io::Write;
+use std::time::{Duration, Instant};
+
+use crate::abf::Abf;
+use crate::column::{decode_segment_ids, next_idf_segment, parse_idfmeta, value_text, XM_DATA_ID_NULL};
+use crate::csv::{CsvOptions, CsvSink};
+use crate::dictionary::{parse_string_dictionary, StringDictionary};
+use crate::metadata::{ColumnInfo, TableInfo};
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Default)]
+pub struct ExportOptions {
+    /// 只导这些列；None 表示全部可见列
+    pub columns: Option<Vec<String>>,
+    /// 最多导多少行
+    pub limit: Option<u64>,
+    /// 连隐藏列一起导
+    pub include_hidden: bool,
+    pub csv: CsvOptions,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportStats {
+    pub rows: u64,
+    pub segments: usize,
+    /// 建流（读字典、解析 idfmeta）耗时
+    pub build_elapsed: Duration,
+    /// 真正的解码 + 写盘耗时
+    pub elapsed: Duration,
+}
+
+/// 一个分区的顺序游标。
+struct PartCursor<'a> {
+    idf: &'a [u8],
+    pos: usize,
+    metas: Vec<crate::column::SegmentMeta>,
+    seg: usize,
+}
+
+struct ColumnStream<'a> {
+    col: &'a ColumnInfo,
+    dict: Option<StringDictionary>,
+    parts: Vec<PartCursor<'a>>,
+    cur_part: usize,
+}
+
+impl<'a> ColumnStream<'a> {
+    fn build(abf: &Abf, data: &'a [u8], col: &'a ColumnInfo) -> Result<Self> {
+        let dict = match col.dictionary.as_deref() {
+            Some(name) => {
+                let entry = abf
+                    .find(name)
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| Error::Format(format!("ABF 里找不到字典 {name}")))?;
+                Some(parse_string_dictionary(abf.read(data, entry)?)?)
+            }
+            None => None,
+        };
+
+        if col.data_files.is_empty() || col.meta_files.is_empty() {
+            return Err(Error::Format(format!(
+                "列 {} 没有 .idf/.idfmeta（可能是计算列或空列）",
+                col.name
+            )));
+        }
+
+        let mut parts = Vec::new();
+        for (idf_name, meta_name) in col.data_files.iter().zip(col.meta_files.iter()) {
+            let idf_entry = abf
+                .find(idf_name)
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::Format(format!("ABF 里找不到 {idf_name}")))?;
+            let meta_entry = abf
+                .find(meta_name)
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::Format(format!("ABF 里找不到 {meta_name}")))?;
+
+            let idf = abf.read(data, idf_entry)?;
+            let metas = parse_idfmeta(abf.read(data, meta_entry)?)?;
+            parts.push(PartCursor {
+                idf,
+                pos: 0,
+                metas,
+                seg: 0,
+            });
+        }
+
+        Ok(Self {
+            col,
+            dict,
+            parts,
+            cur_part: 0,
+        })
+    }
+
+    fn segment_count(&self) -> usize {
+        self.parts.iter().map(|p| p.metas.len()).sum()
+    }
+
+    /// 解下一段；走到末尾返回 None。
+    fn next_segment(&mut self) -> Result<Option<Vec<Option<String>>>> {
+        loop {
+            if self.cur_part >= self.parts.len() {
+                return Ok(None);
+            }
+            if self.parts[self.cur_part].seg >= self.parts[self.cur_part].metas.len() {
+                self.cur_part += 1;
+                continue;
+            }
+
+            let part = &mut self.parts[self.cur_part];
+            let meta = part.metas[part.seg].clone();
+            part.seg += 1;
+
+            let Some(seg) = next_idf_segment(part.idf, &mut part.pos)? else {
+                return Ok(None);
+            };
+
+            let ids = decode_segment_ids(&seg, &meta);
+            let mut out = Vec::with_capacity(ids.len());
+
+            match &self.dict {
+                Some(dict) => {
+                    for id in ids {
+                        out.push(dict.get(id).map(|s| s.to_string()));
+                    }
+                }
+                None => {
+                    for id in ids {
+                        if id == XM_DATA_ID_NULL {
+                            out.push(None);
+                        } else {
+                            out.push(value_text(id, self.col.base_id, self.col.magnitude));
+                        }
+                    }
+                }
+            }
+
+            return Ok(Some(out));
+        }
+    }
+}
+
+/// 把一张表流式写成 CSV。
+pub fn export_table<W: Write>(
+    abf: &Abf,
+    data: &[u8],
+    table: &TableInfo,
+    opts: &ExportOptions,
+    out: W,
+    mut progress: impl FnMut(u64, usize),
+) -> Result<ExportStats> {
+    let build_started = Instant::now();
+
+    // 1) 选列
+    let mut wanted: Vec<&ColumnInfo> = Vec::new();
+    for col in &table.columns {
+        if !opts.include_hidden && col.hidden {
+            continue;
+        }
+        if let Some(names) = &opts.columns {
+            if !names.iter().any(|n| n == &col.name) {
+                continue;
+            }
+        }
+        wanted.push(col);
+    }
+    if wanted.is_empty() {
+        return Err(Error::Format(format!(
+            "表 {} 没有可导出的列（检查 --columns / --include-hidden）",
+            table.name
+        )));
+    }
+    if let Some(names) = &opts.columns {
+        for n in names {
+            if !wanted.iter().any(|c| &c.name == n) {
+                return Err(Error::Format(format!("列 {n:?} 不存在或没有存储数据")));
+            }
+        }
+    }
+
+    // 2) 建流
+    let mut streams: Vec<ColumnStream> = wanted
+        .iter()
+        .map(|c| ColumnStream::build(abf, data, c))
+        .collect::<Result<_>>()?;
+
+    // 3) 段数必须一致，否则行会错位
+    let seg_count = streams[0].segment_count();
+    for s in &streams[1..] {
+        if s.segment_count() != seg_count {
+            return Err(Error::Format(format!(
+                "表的列段数不一致：{} 有 {} 段，{} 有 {} 段",
+                streams[0].col.name,
+                seg_count,
+                s.col.name,
+                s.segment_count()
+            )));
+        }
+    }
+    let build_elapsed = build_started.elapsed();
+    let started = Instant::now();
+
+    // 4) 写
+    let mut sink = CsvSink::new(out, opts.csv.clone());
+    let names: Vec<&str> = wanted.iter().map(|c| c.name.as_str()).collect();
+    sink.write_header(&names)?;
+
+    let mut rows: u64 = 0;
+    let limit = opts.limit.unwrap_or(u64::MAX);
+
+    'outer: for s in 0..seg_count {
+        let mut segment: Vec<Vec<Option<String>>> = Vec::with_capacity(streams.len());
+        for st in &mut streams {
+            match st.next_segment()? {
+                Some(v) => segment.push(v),
+                None => break 'outer,
+            }
+        }
+
+        let seg_rows = segment[0].len();
+        for v in &segment[1..] {
+            if v.len() != seg_rows {
+                return Err(Error::Format(format!(
+                    "段 {s} 的行数不一致：{} 行 vs {} 行",
+                    seg_rows,
+                    v.len()
+                )));
+            }
+        }
+
+        for r in 0..seg_rows {
+            if rows >= limit {
+                break 'outer;
+            }
+            let mut row: Vec<Option<&str>> = Vec::with_capacity(segment.len());
+            for col_values in &segment {
+                row.push(col_values[r].as_deref());
+            }
+            sink.write_row(&row)?;
+            rows += 1;
+        }
+
+        progress(rows, s + 1);
+    }
+
+    sink.flush()?;
+
+    Ok(ExportStats {
+        rows,
+        segments: seg_count,
+        build_elapsed,
+        elapsed: started.elapsed(),
+    })
+}

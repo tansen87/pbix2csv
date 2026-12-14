@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -47,6 +49,36 @@ enum Command {
         /// 显示存储文件(.dictionary / .idf / .idfmeta)
         #[arg(long)]
         files: bool,
+    },
+
+    /// 把一张表流式导出成 CSV
+    Export {
+        file: PathBuf,
+        #[arg(long)]
+        table: String,
+        #[arg(short, long)]
+        out: PathBuf,
+        /// 只导这些列（逗号分隔）
+        #[arg(long)]
+        columns: Option<String>,
+        /// 最多导多少行
+        #[arg(long)]
+        limit: Option<u64>,
+        /// 引号策略：all（默认）或 minimal
+        #[arg(long, default_value = "all")]
+        quote: String,
+        /// 换行：crlf（默认）或 lf
+        #[arg(long, default_value = "crlf")]
+        eol: String,
+        /// 把 CR/LF/TAB 压成空格：none（默认）或 space
+        #[arg(long, default_value = "none")]
+        sanitize: String,
+        /// 空值写成什么文本
+        #[arg(long, default_value = "")]
+        null_text: String,
+        /// 连隐藏列一起导
+        #[arg(long)]
+        include_hidden: bool,
     },
 
     /// 解一列的值(S4:目前只支持无字典的数值列)
@@ -292,6 +324,104 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
+        Command::Export {
+            file,
+            table,
+            out,
+            columns,
+            limit,
+            quote,
+            eol,
+            sanitize,
+            null_text,
+            include_hidden,
+        } => {
+            use pbix2csv_core::csv::{CsvOptions, Sanitize};
+            use pbix2csv_core::export::{export_table, ExportOptions};
+
+            let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
+            let abf = pbix2csv_core::abf::Abf::parse(data.as_slice())?;
+            let entry = abf
+                .find("metadata.sqlitedb")
+                .into_iter()
+                .next()
+                .ok_or("ABF 里没有 metadata.sqlitedb")?;
+            let model =
+                pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
+
+            let tbl = model
+                .tables
+                .iter()
+                .find(|t| t.name == table)
+                .ok_or_else(|| format!("模型里没有表 {table:?}"))?;
+
+            let csv_opts = CsvOptions {
+                quote_all: quote != "minimal",
+                crlf: eol != "lf",
+                sanitize: if sanitize == "space" {
+                    Sanitize::Space
+                } else {
+                    Sanitize::None
+                },
+                null_text,
+                ..Default::default()
+            };
+            let opts = ExportOptions {
+                columns: columns.map(|s| {
+                    s.split(',')
+                        .map(|x| x.trim().to_string())
+                        .filter(|x| !x.is_empty())
+                        .collect()
+                }),
+                limit,
+                include_hidden,
+                csv: csv_opts,
+            };
+
+            let handle = std::fs::File::create(&out)?;
+            let writer = std::io::BufWriter::with_capacity(4 << 20, handle);
+            let mut counter = Counting::new(writer);
+            let bytes_handle = counter.handle();
+
+            let started = Instant::now();
+            let mut last_print = Instant::now();
+            let stats = export_table(
+                &abf,
+                data.as_slice(),
+                tbl,
+                &opts,
+                &mut counter,
+                |rows, seg| {
+                    if last_print.elapsed().as_millis() >= 1000 {
+                        let secs = started.elapsed().as_secs_f64().max(0.001);
+                        eprintln!(
+                            "  {rows:>12} 行  段 {seg}   {:>8.0} 行/秒   {:>7.1} MB",
+                            rows as f64 / secs,
+                            bytes_handle.get() as f64 / 1024.0 / 1024.0
+                        );
+                        last_print = Instant::now();
+                    }
+                },
+            )?;
+            counter.flush()?;
+            let total_bytes = bytes_handle.get();
+
+            println!("已导出  {}", out.display());
+            println!("  行数    {}", stats.rows);
+            println!("  体积    {}（{} 字节）", human_bytes(total_bytes), total_bytes);
+            println!("  段数    {}", stats.segments);
+            println!("  建流    {:?}（读字典 / idfmeta）", stats.build_elapsed);
+            println!(
+                "  导出    {:?}（{:>8.0} 行/秒）",
+                stats.elapsed,
+                stats.rows as f64 / stats.elapsed.as_secs_f64().max(0.001)
+            );
+            if matches!(opts.csv.sanitize, Sanitize::Space) {
+                eprintln!("注意：已开启 sanitize=space，CR/LF/TAB 被替换为空格，不是无损导出");
+            }
+            Ok(())
+        }
+
         Command::Col {
             file,
             table,
@@ -370,6 +500,37 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  总耗时    {:?}", started.elapsed());
             Ok(())
         }
+    }
+}
+
+/// 统计写出字节数的包装器（进度里要读，所以用 Rc<Cell> 共享）。
+struct Counting<W: Write> {
+    inner: W,
+    bytes: Rc<Cell<u64>>,
+}
+
+impl<W: Write> Counting<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes: Rc::new(Cell::new(0)),
+        }
+    }
+
+    fn handle(&self) -> Rc<Cell<u64>> {
+        self.bytes.clone()
+    }
+}
+
+impl<W: Write> Write for Counting<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes.set(self.bytes.get() + n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 

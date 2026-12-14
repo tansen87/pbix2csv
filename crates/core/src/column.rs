@@ -291,6 +291,47 @@ fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
 // 值编码列
 // ---------------------------------------------------------------------------
 
+/// 从 `.idf` 的当前位置读一个段，并把游标推进到下一段起点。
+///
+/// `.idf` 是段顺序排列的，所以流式导出用游标按需取段即可，
+/// 不需要把整个文件（大模型几百 MB）切成结构体常驻内存。
+/// 实测 SDOs 里的 `segment_data_size` 可能是 0，不能依赖它切分。
+pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegment>> {
+    if *pos >= bytes.len() {
+        return Ok(None);
+    }
+
+    let mut cur = Cur::at(bytes, *pos);
+    let primary = cur.u64()?;
+    if primary > 10_000_000 {
+        return Err(Error::Format(format!("idf 段条目数异常：{primary}")));
+    }
+
+    let mut entries = Vec::with_capacity(primary as usize);
+    for _ in 0..primary {
+        let data_value = cur.u32()?;
+        let repeat_value = cur.u32()?;
+        entries.push((data_value, repeat_value));
+    }
+
+    let sub = cur.u64()?;
+    if sub > 100_000_000 {
+        return Err(Error::Format(format!("idf 位打包字数异常：{sub}")));
+    }
+    let mut words = Vec::with_capacity(sub as usize);
+    for _ in 0..sub {
+        words.push(cur.u64()?);
+    }
+
+    *pos = cur.position();
+    Ok(Some(IdfSegment { entries, words }))
+}
+
+/// 值编码列的一个数据 ID 转文本；NULL 返回 None。
+pub fn value_text(id: i64, base_id: i64, magnitude: f64) -> Option<String> {
+    value_of(id, base_id, magnitude).map(format_number)
+}
+
 /// 解一列的所有数据 ID（多个分区按存储序拼接）。
 fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64>> {
     if col.data_files.is_empty() || col.meta_files.is_empty() {
@@ -450,7 +491,7 @@ pub fn inspect_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<String
 
     for (i, (m, seg)) in metas.iter().zip(segments.iter()).enumerate().take(3) {
         s.push_str(&format!(
-            "  #{i} records={} base_id={} cc={} scc={} bit_width={} min_id={} nulls={} sub={} \n",
+            "  #{i} records={} base_id={} cc={} scc={} bit_width={} min_id={} nulls={} sub={} dos=({}, {})\n",
             m.records,
             m.base_id,
             m.compression_class,
@@ -458,7 +499,9 @@ pub fn inspect_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<String
             m.bit_width,
             m.min_data_id,
             m.has_nulls,
-            m.has_subsegment
+            m.has_subsegment,
+            m.data_offset,
+            m.data_size
         ));
         s.push_str(&format!(
             "       entries={} words={} 前 3 条={:?}\n",
@@ -495,6 +538,14 @@ struct Cur<'a> {
 impl<'a> Cur<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn at(buf: &'a [u8], pos: usize) -> Self {
+        Self { buf, pos }
+    }
+
+    fn position(&self) -> usize {
+        self.pos
     }
 
     fn remaining(&self) -> usize {

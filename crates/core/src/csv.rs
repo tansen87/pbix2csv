@@ -1,0 +1,274 @@
+//! CSV 输出（S7）：引号、转义、换行、列数断言都在这里。
+//!
+//! 规则（见 DESIGN.md 第 4 节）：
+//! - 编码固定 UTF-8 无 BOM；
+//! - 默认全字段加引号（`quote_all`），任何分隔符冲突都免疫；
+//! - 字段内的 `"` 双写；含 CR / LF / 分隔符时（minimal 模式）强制加引号；
+//! - 每行校验列数，不匹配立刻报错，不静默错位；
+//! - `sanitize` 可以把 CR / LF / TAB 换成空格，给"只认行"的下游用。
+
+use std::io::{self, Write};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sanitize {
+    None,
+    /// CR / LF / TAB → 空格
+    Space,
+}
+
+#[derive(Debug, Clone)]
+pub struct CsvOptions {
+    pub delimiter: u8,
+    pub crlf: bool,
+    pub quote_all: bool,
+    pub sanitize: Sanitize,
+    /// 空值写成什么，默认空字段
+    pub null_text: String,
+}
+
+impl Default for CsvOptions {
+    fn default() -> Self {
+        Self {
+            delimiter: b',',
+            crlf: true,
+            quote_all: true,
+            sanitize: Sanitize::None,
+            null_text: String::new(),
+        }
+    }
+}
+
+pub struct CsvSink<W: Write> {
+    w: W,
+    opts: CsvOptions,
+    ncols: usize,
+    row: Vec<u8>,
+}
+
+impl<W: Write> CsvSink<W> {
+    pub fn new(w: W, opts: CsvOptions) -> Self {
+        Self {
+            w,
+            opts,
+            ncols: 0,
+            row: Vec::with_capacity(1024),
+        }
+    }
+
+    pub fn write_header(&mut self, names: &[&str]) -> io::Result<()> {
+        self.ncols = names.len();
+        self.row.clear();
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 {
+                self.row.push(self.opts.delimiter);
+            }
+            self.push_field(name);
+        }
+        self.end_row()?;
+        Ok(())
+    }
+
+    pub fn write_row(&mut self, cells: &[Option<&str>]) -> io::Result<()> {
+        assert_eq!(
+            cells.len(),
+            self.ncols,
+            "列数不匹配：表头 {} 列，数据 {} 列",
+            self.ncols,
+            cells.len()
+        );
+
+        self.row.clear();
+        for (i, cell) in cells.iter().enumerate() {
+            if i > 0 {
+                self.row.push(self.opts.delimiter);
+            }
+            match cell {
+                Some(v) => self.push_field(v),
+                None => {
+                    let null_text = self.opts.null_text.clone();
+                    self.push_field(&null_text);
+                }
+            }
+        }
+        self.end_row()?;
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+
+    fn end_row(&mut self) -> io::Result<()> {
+        if self.opts.crlf {
+            self.row.push(b'\r');
+        }
+        self.row.push(b'\n');
+        self.w.write_all(&self.row)
+    }
+
+    fn push_field(&mut self, value: &str) {
+        let bytes = value.as_bytes();
+        let needs_quote = self.opts.quote_all
+            || bytes.iter().any(|&c| {
+                c == b'"' || c == self.opts.delimiter || c == b'\r' || c == b'\n'
+            });
+
+        if !needs_quote {
+            match self.opts.sanitize {
+                Sanitize::None => self.row.extend_from_slice(bytes),
+                Sanitize::Space => {
+                    for &c in bytes {
+                        self.row.push(if c == b'\r' || c == b'\n' || c == b'\t' {
+                            b' '
+                        } else {
+                            c
+                        });
+                    }
+                }
+            }
+            return;
+        }
+
+        self.row.push(b'"');
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            match (c, self.opts.sanitize) {
+                (b'"', _) => {
+                    self.row.push(b'"');
+                    self.row.push(b'"');
+                }
+                (b'\r', Sanitize::Space) => {
+                    // CRLF 折成一个空格，避免一个换行变两个空格
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        i += 1;
+                    }
+                    self.row.push(b' ');
+                }
+                (b'\n' | b'\t', Sanitize::Space) => self.row.push(b' '),
+                _ => self.row.push(c),
+            }
+            i += 1;
+        }
+        self.row.push(b'"');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn render(cells: &[Option<&str>], opts: CsvOptions) -> String {
+        let mut buf = Vec::new();
+        {
+            let mut sink = CsvSink::new(&mut buf, opts);
+            sink.write_header(&vec!["c"; cells.len()])
+                .expect("表头应写入成功");
+            sink.write_row(cells).expect("行应写入成功");
+        }
+        String::from_utf8(buf).expect("输出必须是 UTF-8")
+    }
+
+    #[test]
+    fn 分隔符不会撑开字段() {
+        let out = render(&[Some("a,b"), Some("c")], CsvOptions::default());
+        assert_eq!(out, "\"c\",\"c\"\r\n\"a,b\",\"c\"\r\n");
+    }
+
+    #[test]
+    fn 引号双写() {
+        let out = render(&[Some("say \"hi\"")], CsvOptions::default());
+        assert_eq!(out, "\"c\"\r\n\"say \"\"hi\"\"\"\r\n");
+    }
+
+    #[test]
+    fn 换行被引号包住且行数不多() {
+        let out = render(&[Some("l1\r\nl2"), Some("x")], CsvOptions::default());
+        assert_eq!(out, "\"c\",\"c\"\r\n\"l1\r\nl2\",\"x\"\r\n");
+
+        // 回读必须只有 1 条数据行
+        let mut rdr = csv_reader(out.as_bytes());
+        assert_eq!(rdr.len(), 2);
+        assert_eq!(rdr[1], vec!["l1\r\nl2".to_string(), "x".to_string()]);
+    }
+
+    #[test]
+    fn 制表符与竖线() {
+        let out = render(&[Some("a\tb|c")], CsvOptions::default());
+        assert_eq!(out, "\"c\"\r\n\"a\tb|c\"\r\n");
+    }
+
+    #[test]
+    fn sanitize_把控制字符换成空格() {
+        let mut opts = CsvOptions::default();
+        opts.sanitize = Sanitize::Space;
+        let out = render(&[Some("a\r\nb\tc")], opts);
+        // CRLF 只折成一个空格
+        assert_eq!(out, "\"c\"\r\n\"a b c\"\r\n");
+    }
+
+    #[test]
+    fn minimal_模式只在必要时加引号() {
+        let mut opts = CsvOptions::default();
+        opts.quote_all = false;
+        let out = render(&[Some("plain"), Some("a,b")], opts);
+        assert_eq!(out, "c,c\r\nplain,\"a,b\"\r\n");
+    }
+
+    #[test]
+    fn 空值写成指定文本() {
+        let mut opts = CsvOptions::default();
+        opts.null_text = "NULL".to_string();
+        let out = render(&[Some("x"), None], opts);
+        assert_eq!(out, "\"c\",\"c\"\r\n\"x\",\"NULL\"\r\n");
+    }
+
+    #[test]
+    fn lf_换行() {
+        let mut opts = CsvOptions::default();
+        opts.crlf = false;
+        let out = render(&[Some("a")], opts);
+        assert_eq!(out, "\"c\"\n\"a\"\n");
+    }
+
+    // 极简 CSV 解析，只为验证"一行还是一条数据"
+    fn csv_reader(bytes: &[u8]) -> Vec<Vec<String>> {
+        let text = String::from_utf8_lossy(bytes).to_string();
+        let mut rows = Vec::new();
+        let mut row = Vec::new();
+        let mut field = String::new();
+        let mut in_quotes = false;
+        let mut chars = text.chars().peekable();
+
+        while let Some(c) = chars.next() {
+            if in_quotes {
+                if c == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                } else {
+                    field.push(c);
+                }
+                continue;
+            }
+            match c {
+                '"' => in_quotes = true,
+                ',' => row.push(std::mem::take(&mut field)),
+                '\r' if chars.peek() == Some(&'\n') => {}
+                '\n' => {
+                    row.push(std::mem::take(&mut field));
+                    rows.push(std::mem::take(&mut row));
+                }
+                _ => field.push(c),
+            }
+        }
+        if !field.is_empty() || !row.is_empty() {
+            row.push(field);
+            rows.push(row);
+        }
+        rows
+    }
+}

@@ -26,3 +26,6 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+# 运行输出
+/testdata/*.out
+/testdata/*.err
