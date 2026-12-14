@@ -1799,7 +1799,7 @@ impl PbixApp {
                     .flex()
                     .items_start()
                     .gap_2()
-                    .w(px(420.))
+                    .w(px(480.))
                     .rounded(radius)
                     .border_1()
                     .border_color(border)
