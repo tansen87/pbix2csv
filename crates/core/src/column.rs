@@ -1,0 +1,500 @@
+//! 列数据解码（S4）：`.idfmeta` 段表 + `.idf` 的 RLE/位打包 + 值编码。
+//!
+//! `.idfmeta`（每个分区一个，Kaitai 结构，见参考实现 `IdfmetaParser`）：
+//!
+//! ```text
+//! "<1:CP\0" u8 n
+//!   n × CS: "<1:CS\0" u8 records, u8 base_id,
+//!            [非子段] u32 compression_class, u32 sub_compression_class,
+//!                    [若 compression_class == 703066] u64×3 + u8,
+//!                    u32 first_run_value,
+//!                    SS("<1:SS\0" u64 distinct, u32 min_data_id, u32 max_data_id,
+//!                       u32 orig_min, i64 rle_sort_order, u64 row_count,
+//!                       u8 has_nulls, u64 rle_runs, u64 others_rle_runs "SS:1>\0"),
+//!            u8 has_subsegment [递归 CS],
+//!            "CS:1>\0"
+//! "CP:1>\0"
+//! [可选] SDOs: "<1:SDOs\0" n × CSDOs("<1:CSDOs\0" i64 size, i64 offset …) "SDOs:1>\0"
+//! ```
+//!
+//! `.idf`（顺序排列的段）：
+//!
+//! ```text
+//! u64 primary_count
+//! primary_count × { u32 data_value, u32 repeat_value }
+//! u64 sub_count
+//! sub_count × u64（位打包的 64 位字）
+//! ```
+//!
+//! 解码规则（RLE + 位打包混合）：
+//! - `data_value + 已消费的位打包个数 == 0xFFFFFFFF` 时，这一段取位打包流；
+//! - 否则把 `data_value` 重复 `repeat_value` 次（重复次数按段声明的 records 截断）。
+//!
+//! 值编码列（没有 `.dictionary` 的数值列）用 `value = (id + BaseId) / Magnitude`，
+//! `id == 2` 是 NULL 哨兵。
+
+use crate::abf::Abf;
+use crate::metadata::ColumnInfo;
+use crate::{Error, Result};
+
+/// VertiPaq 里 NULL 的数据 ID 哨兵。
+pub const XM_DATA_ID_NULL: i64 = 2;
+
+/// 位打包用的结束哨兵。
+const BITPACK_SENTINEL: u64 = 0xFFFF_FFFF;
+
+#[derive(Debug, Clone, Default)]
+pub struct SegmentMeta {
+    /// 该段的行数（`CS.records`，u64）
+    pub records: u64,
+    pub base_id: u64,
+    pub compression_class: u32,
+    pub sub_compression_class: u32,
+    pub bit_width: u32,
+    pub min_data_id: u32,
+    pub row_count: u64,
+    pub has_nulls: bool,
+    pub has_subsegment: bool,
+    pub data_offset: i64,
+    pub data_size: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IdfSegment {
+    /// (data_value, repeat_value)
+    pub entries: Vec<(u32, u32)>,
+    /// 位打包字
+    pub words: Vec<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// .idfmeta
+// ---------------------------------------------------------------------------
+
+pub fn parse_idfmeta(bytes: &[u8]) -> Result<Vec<SegmentMeta>> {
+    let mut cur = Cur::new(bytes);
+    cur.expect(b"<1:CP\0")?;
+    // 注意：Kaitai 的 u8 是 8 字节，不是 1 字节
+    let n = cur.u64()? as usize;
+
+    let mut segments = Vec::with_capacity(n);
+    for _ in 0..n {
+        segments.push(parse_cs(&mut cur, false)?);
+    }
+    cur.expect(b"CP:1>\0")?;
+
+    // 可选的 SDOs：给出每段在 .idf 里的偏移与长度
+    if cur.remaining() >= 8 {
+        cur.expect(b"<1:SDOs\0")?;
+        for seg in segments.iter_mut() {
+            cur.expect(b"<1:CSDOs\0")?;
+            let size = cur.i64()?;
+            let offset = cur.i64()?;
+            seg.data_size = size;
+            seg.data_offset = offset;
+            if seg.has_subsegment {
+                skip_csdos_nested(&mut cur)?;
+            }
+            cur.expect(b"CSDOs:1>\0")?;
+        }
+        cur.expect(b"SDOs:1>\0")?;
+    }
+
+    Ok(segments)
+}
+
+fn skip_csdos_nested(cur: &mut Cur) -> Result<()> {
+    cur.expect(b"<1:CSDOs\0")?;
+    let _size = cur.i64()?;
+    let _offset = cur.i64()?;
+    cur.expect(b"CSDOs:1>\0")?;
+    Ok(())
+}
+
+fn parse_cs(cur: &mut Cur, is_subsegment: bool) -> Result<SegmentMeta> {
+    cur.expect(b"<1:CS\0")?;
+    let mut meta = SegmentMeta {
+        records: cur.u64()?,
+        base_id: cur.u64()?,
+        ..Default::default()
+    };
+
+    if !is_subsegment {
+        meta.compression_class = cur.u32()?;
+        meta.sub_compression_class = cur.u32()?;
+
+        // HybridRLE 才有这 25 字节的 facet 数据
+        if meta.compression_class == 703066 {
+            let _bookmark_bits = cur.u64()?;
+            let _alloc = cur.u64()?;
+            let _used = cur.u64()?;
+            let _needs_resizing = cur.u8()?;
+        }
+
+        let _first_run_value = cur.u32()?;
+
+        cur.expect(b"<1:SS\0")?;
+        let _distinct_states = cur.u64()?;
+        meta.min_data_id = cur.u32()?;
+        let _max_data_id = cur.u32()?;
+        let _orig_min = cur.u32()?;
+        let _rle_sort_order = cur.i64()?;
+        meta.row_count = cur.u64()?;
+        meta.has_nulls = cur.u8()? != 0;
+        let _rle_runs = cur.u64()?;
+        let _others_rle_runs = cur.u64()?;
+        cur.expect(b"SS:1>\0")?;
+    }
+
+    meta.has_subsegment = cur.u8()? != 0;
+    if meta.has_subsegment {
+        let _sub = parse_cs(cur, true)?;
+    }
+
+    cur.expect(b"CS:1>\0")?;
+
+    meta.bit_width = bit_width(meta.compression_class, meta.sub_compression_class);
+    Ok(meta)
+}
+
+/// 压缩类 ID → 位宽（703030 是基准）。
+fn bit_width(compression_class: u32, sub_compression_class: u32) -> u32 {
+    fn one(c: u32) -> u32 {
+        if (703031..=703040).contains(&c) {
+            c - 703030
+        } else {
+            match c {
+                703042 => 12,
+                703046 => 16,
+                703051 => 21,
+                703062 => 32,
+                _ => 0,
+            }
+        }
+    }
+
+    if compression_class == 703066 {
+        one(sub_compression_class)
+    } else {
+        one(compression_class)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// .idf
+// ---------------------------------------------------------------------------
+
+pub fn parse_idf(bytes: &[u8]) -> Result<Vec<IdfSegment>> {
+    let mut cur = Cur::new(bytes);
+    let mut segments = Vec::new();
+
+    while cur.remaining() > 0 {
+        let primary = cur.u64()?;
+        if primary > 10_000_000 {
+            return Err(Error::Format(format!(
+                "idf 段条目数异常：{primary}，可能不是 .idf"
+            )));
+        }
+        let mut entries = Vec::with_capacity(primary as usize);
+        for _ in 0..primary {
+            let data_value = cur.u32()?;
+            let repeat_value = cur.u32()?;
+            entries.push((data_value, repeat_value));
+        }
+
+        let sub = cur.u64()?;
+        let mut words = Vec::with_capacity(sub as usize);
+        for _ in 0..sub {
+            words.push(cur.u64()?);
+        }
+
+        segments.push(IdfSegment { entries, words });
+    }
+
+    Ok(segments)
+}
+
+/// 把一段 RLE + 位打包混合解码成数据 ID。
+pub fn decode_segment_ids(seg: &IdfSegment, meta: &SegmentMeta) -> Vec<i64> {
+    // 有 NULL 的段以 NULL 哨兵为基准，其余以本段最小 ID 为基准
+    let base = if meta.has_nulls {
+        XM_DATA_ID_NULL
+    } else {
+        meta.min_data_id as i64
+    };
+
+    let bitpacked = unpack(&seg.words, meta.bit_width, base);
+
+    let cap = meta.records as u64;
+    let mut out: Vec<i64> = Vec::with_capacity(cap as usize);
+    let mut bp_offset: u64 = 0;
+
+    for &(data_value, repeat_value) in &seg.entries {
+        if cap != 0 && out.len() as u64 >= cap {
+            break;
+        }
+        let mut count = repeat_value as u64;
+        if cap != 0 {
+            count = count.min(cap - out.len() as u64);
+        }
+        if count == 0 {
+            continue;
+        }
+
+        if data_value as u64 + bp_offset == BITPACK_SENTINEL {
+            let take = count.min(bitpacked.len().saturating_sub(bp_offset as usize) as u64);
+            let start = bp_offset as usize;
+            out.extend_from_slice(&bitpacked[start..start + take as usize]);
+            // 位打包流不够时用最后一个值补齐，避免长度错位
+            if take < count {
+                let fill = bitpacked.last().copied().unwrap_or(base);
+                out.extend(std::iter::repeat(fill).take((count - take) as usize));
+            }
+            bp_offset += count;
+        } else {
+            out.extend(std::iter::repeat(data_value as i64).take(count as usize));
+        }
+    }
+
+    out
+}
+
+fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
+    if bit_width == 0 || words.is_empty() {
+        return Vec::new();
+    }
+
+    // 退化编码：单个全零字表示整段都等于基准值
+    if words.len() == 1 && words[0] == 0 {
+        return vec![base];
+    }
+
+    let per_word = 64 / bit_width as usize;
+    let mask: u64 = if bit_width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bit_width) - 1
+    };
+
+    let mut out = Vec::with_capacity(words.len() * per_word);
+    for &word in words {
+        for i in 0..per_word {
+            let v = (word >> (i * bit_width as usize)) & mask;
+            out.push(v as i64 + base);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 值编码列
+// ---------------------------------------------------------------------------
+
+/// 解一列值编码（无字典）的数值，返回文本前的 f64 值；NULL 为 None。
+pub fn decode_value_column(
+    abf: &Abf,
+    data: &[u8],
+    col: &ColumnInfo,
+) -> Result<Vec<Option<f64>>> {
+    if col.dictionary.is_some() {
+        return Err(Error::Unsupported(format!(
+            "列 {} 有字典，S4 只做了值编码列（放 S5）",
+            col.name
+        )));
+    }
+    if col.data_files.is_empty() || col.meta_files.is_empty() {
+        return Err(Error::Format(format!("列 {} 没有 .idf/.idfmeta", col.name)));
+    }
+
+    let mut out = Vec::new();
+
+    for (idf_name, meta_name) in col.data_files.iter().zip(col.meta_files.iter()) {
+        let idf_entry = abf
+            .find(idf_name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {idf_name}")))?;
+        let meta_entry = abf
+            .find(meta_name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {meta_name}")))?;
+
+        let idf_bytes = abf.read(data, idf_entry)?;
+        let meta_bytes = abf.read(data, meta_entry)?;
+
+        let segments = parse_idf(idf_bytes)?;
+        let metas = parse_idfmeta(meta_bytes)?;
+
+        if segments.len() != metas.len() {
+            return Err(Error::Format(format!(
+                "{} 与 {} 段数不一致：{} vs {}",
+                idf_name,
+                meta_name,
+                segments.len(),
+                metas.len()
+            )));
+        }
+
+        for (seg, meta) in segments.iter().zip(metas.iter()) {
+            let ids = decode_segment_ids(seg, meta);
+            for id in ids {
+                out.push(value_of(id, col.base_id, col.magnitude));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {
+    if id == XM_DATA_ID_NULL {
+        return None;
+    }
+    let raw = (id + base_id) as f64;
+    Some(if magnitude != 0.0 {
+        raw / magnitude
+    } else {
+        raw
+    })
+}
+
+/// 诊断用：把第一段 idfmeta 与 idf 的解析结果打出来。
+pub fn inspect_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<String> {
+    let mut s = String::new();
+    let idf_name = col
+        .data_files
+        .first()
+        .ok_or_else(|| Error::Format("没有 .idf".into()))?;
+    let meta_name = col
+        .meta_files
+        .first()
+        .ok_or_else(|| Error::Format("没有 .idfmeta".into()))?;
+
+    s.push_str(&format!("idf   {idf_name}\nmeta  {meta_name}\n"));
+
+    let idf_entry = abf
+        .find(idf_name)
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Format(format!("找不到 {idf_name}")))?;
+    let meta_entry = abf
+        .find(meta_name)
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Format(format!("找不到 {meta_name}")))?;
+
+    let idf_bytes = abf.read(data, idf_entry)?;
+    let meta_bytes = abf.read(data, meta_entry)?;
+    s.push_str(&format!(
+        "字节  idf={} meta={}\n",
+        idf_bytes.len(),
+        meta_bytes.len()
+    ));
+
+    let metas = parse_idfmeta(meta_bytes)?;
+    let segments = parse_idf(idf_bytes)?;
+    s.push_str(&format!(
+        "段数  meta={} idf={}\n",
+        metas.len(),
+        segments.len()
+    ));
+
+    for (i, (m, seg)) in metas.iter().zip(segments.iter()).enumerate().take(3) {
+        s.push_str(&format!(
+            "  #{i} records={} base_id={} cc={} scc={} bit_width={} min_id={} nulls={} sub={} \n",
+            m.records,
+            m.base_id,
+            m.compression_class,
+            m.sub_compression_class,
+            m.bit_width,
+            m.min_data_id,
+            m.has_nulls,
+            m.has_subsegment
+        ));
+        s.push_str(&format!(
+            "       entries={} words={} 前 3 条={:?}\n",
+            seg.entries.len(),
+            seg.words.len(),
+            &seg.entries.iter().take(3).collect::<Vec<_>>()
+        ));
+        s.push_str(&format!(
+            "       words 前 2 个={:?}\n",
+            &seg.words.iter().take(2).collect::<Vec<_>>()
+        ));
+        let ids = decode_segment_ids(seg, m);
+        let tail_start = 66.min(ids.len());
+        s.push_str(&format!(
+            "       解码 {} 个 id，前 3 个={:?}，第 66..72 个={:?}\n",
+            ids.len(),
+            &ids.iter().take(3).collect::<Vec<_>>(),
+            &ids[tail_start..(tail_start + 6).min(ids.len())]
+        ));
+    }
+
+    Ok(s)
+}
+
+// ---------------------------------------------------------------------------
+// 游标
+// ---------------------------------------------------------------------------
+
+struct Cur<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cur<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| Error::Format("偏移溢出".into()))?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| Error::Format(format!("读取越界：需要 {n} 字节，剩 {}", self.remaining())))?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn expect(&mut self, tag: &[u8]) -> Result<()> {
+        let got = self.take(tag.len())?;
+        if got != tag {
+            return Err(Error::Format(format!(
+                "标记不匹配：期望 {:?}，实际 {:?}",
+                String::from_utf8_lossy(tag),
+                String::from_utf8_lossy(got)
+            )));
+        }
+        Ok(())
+    }
+
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn i64(&mut self) -> Result<i64> {
+        Ok(self.u64()? as i64)
+    }
+}

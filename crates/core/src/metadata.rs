@@ -76,6 +76,11 @@ pub struct ColumnInfo {
     pub position: i64,
     /// 字典文件(`.dictionary`), 字符串列才有
     pub dictionary: Option<String>,
+    /// 值编码参数：value = (id + base_id) / magnitude
+    pub base_id: i64,
+    pub magnitude: f64,
+    /// 哈希索引文件(`.hidx`), 值编码列通常有
+    pub hidx: Option<String>,
     /// 数据段文件(`.idf`), 多分区会有多个
     pub data_files: Vec<String>,
     /// 段元数据文件(`.idfmeta`)
@@ -171,12 +176,19 @@ fn load_columns(conn: &Connection, table_id: i64) -> Result<Vec<ColumnInfo>> {
                 CASE WHEN c.ExplicitDataType = 1 THEN c.InferredDataType \
                      ELSE c.ExplicitDataType END AS dt, \
                 COALESCE(c.IsHidden, 0), COALESCE(cs.StoragePosition, 0), \
+                COALESCE(ds.BaseId, 0), COALESCE(ds.Magnitude, 0.0), \
                 (SELECT sf.FileName \
-                   FROM DictionaryStorage ds \
-                   JOIN StorageFile sf ON sf.ID = ds.StorageFileID \
-                  WHERE ds.ID = cs.DictionaryStorageID) \
+                   FROM DictionaryStorage ds2 \
+                   JOIN StorageFile sf ON sf.ID = ds2.StorageFileID \
+                  WHERE ds2.ID = cs.DictionaryStorageID), \
+                (SELECT sfh.FileName \
+                   FROM AttributeHierarchy ah \
+                   JOIN AttributeHierarchyStorage ahs ON ahs.ID = ah.AttributeHierarchyStorageID \
+                   JOIN StorageFile sfh ON sfh.ID = ahs.StorageFileID \
+                  WHERE ah.ColumnID = c.ID) \
            FROM [Column] c \
            JOIN ColumnStorage cs ON cs.ID = c.ColumnStorageID \
+           LEFT JOIN DictionaryStorage ds ON ds.ID = cs.DictionaryStorageID \
           WHERE c.TableID = ?1 AND COALESCE(c.Type, 1) IN (1, 2, 4) \
           ORDER BY COALESCE(cs.StoragePosition, 0)",
     )?;
@@ -187,19 +199,26 @@ fn load_columns(conn: &Connection, table_id: i64) -> Result<Vec<ColumnInfo>> {
             r.get::<_, Option<i64>>(1)?.unwrap_or(1),
             r.get::<_, i64>(2)? != 0,
             r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, f64>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
         ))
     })?;
 
     let mut out = Vec::new();
     for row in rows {
-        let (name, dt, hidden, position) = row?;
-        let (dictionary, data_files, meta_files) = load_storage(conn, &name, table_id)?;
+        let (name, dt, hidden, position, base_id, magnitude, dictionary, hidx) = row?;
+        let (dictionary_fallback, data_files, meta_files) = load_storage(conn, &name, table_id)?;
         out.push(ColumnInfo {
             name,
             ty: AmoType::from_code(dt),
             hidden,
             position,
-            dictionary,
+            dictionary: dictionary.or(dictionary_fallback),
+            base_id,
+            magnitude,
+            hidx,
             data_files,
             meta_files,
         });

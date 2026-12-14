@@ -48,6 +48,24 @@ enum Command {
         #[arg(long)]
         files: bool,
     },
+
+    /// 解一列的值(S4:目前只支持无字典的数值列)
+    Col {
+        file: PathBuf,
+        #[arg(long)]
+        table: String,
+        #[arg(long)]
+        column: String,
+        /// 只打印前 N 个值
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// 把整列写到文件(每行一个值,便于和源数据比对)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// 打印解析细节
+        #[arg(long)]
+        debug: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -268,6 +286,84 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         }
                     );
                 }
+            }
+
+            println!("  总耗时    {:?}", started.elapsed());
+            Ok(())
+        }
+
+        Command::Col {
+            file,
+            table,
+            column,
+            limit,
+            out,
+            debug,
+        } => {
+            let started = Instant::now();
+            let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
+            let abf = pbix2csv_core::abf::Abf::parse(data.as_slice())?;
+
+            let entry = abf
+                .find("metadata.sqlitedb")
+                .into_iter()
+                .next()
+                .ok_or("ABF 里没有 metadata.sqlitedb")?;
+            let model =
+                pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
+
+            let tbl = model
+                .tables
+                .iter()
+                .find(|t| t.name == table)
+                .ok_or_else(|| format!("模型里没有表 {table:?}"))?;
+            let col = tbl
+                .columns
+                .iter()
+                .find(|c| c.name == column)
+                .ok_or_else(|| format!("表 {table:?} 没有列 {column:?}"))?;
+
+            println!(
+                "列        {}.{}  类型={}  base_id={}  magnitude={}  idf={} meta={}",
+                table,
+                column,
+                col.ty.label(),
+                col.base_id,
+                col.magnitude,
+                col.data_files.len(),
+                col.meta_files.len()
+            );
+
+            let values = pbix2csv_core::column::decode_value_column(&abf, data.as_slice(), col)?;
+            println!("行数      {}（期望 {}）", values.len(), tbl.rows);
+
+            if debug {
+                print!(
+                    "{}",
+                    pbix2csv_core::column::inspect_column(&abf, data.as_slice(), col)?
+                );
+            }
+
+            for (i, v) in values.iter().take(limit).enumerate() {
+                println!(
+                    "  [{i:>4}] {}",
+                    match v {
+                        Some(x) => format!("{x}"),
+                        None => "(null)".to_string(),
+                    }
+                );
+            }
+
+            if let Some(out) = out {
+                let mut s = String::with_capacity(values.len() * 8);
+                for v in &values {
+                    match v {
+                        Some(x) => s.push_str(&format!("{x}\n")),
+                        None => s.push('\n'),
+                    }
+                }
+                std::fs::write(&out, s)?;
+                println!("已写出    {}（{} 行）", out.display(), values.len());
             }
 
             println!("  总耗时    {:?}", started.elapsed());

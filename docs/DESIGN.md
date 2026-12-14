@@ -299,7 +299,7 @@ pbix2csv export model.pbix -o out/
 | **S1 XPress9** | 移植 C 参考实现(`xpress9-python`, MIT)+ 容器扫描；单/多线程两种形态 | 2–4 天 | ✅ 已完成: `pbix2csv extract` |
 | **S2 ABF** | 虚拟目录 + BackupLog 对齐 + 文件清单 | 1–2 天 | ✅ 已完成: `pbix2csv abf` |
 | **S3 元数据** | 表/列/分区/存储映射(sqlitedb) | 2 天 | ✅ 已完成: `pbix2csv list` |
-| **S4 数值列** | `.idfmeta` + `.idf`(Hybrid RLE + 位打包), int/decimal/currency/double | 3 天 | 与 pbixray 数值逐值相等 |
+| **S4 数值列** | `.idfmeta` + `.idf`(Hybrid RLE + 位打包)，值编码 `(id + BaseId) / Magnitude` | 3 天 | ✅ 已完成：`pbix2csv col`，与源 CSV 对拍一致 |
 | **S5 字符串列** | 字典(Huffman)+ `.hidx` | 2–3 天 | 中文/emoji/超长文本逐值相等 |
 | **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | 抽样与 Desktop 字面一致 |
 | **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | 脏字段样本 100% 不错行 |
@@ -515,6 +515,22 @@ StorageFolder (ID, Path)      -- 形如 "GL TEST (12).tbl\27.prt"
 1. 多线程布局与文档 11.1 的推断一致, **group 内顺序、group 间独立**；流式解压 + 临时文件 mmap 跑通, 峰值内存与文件大小无关(Drop 时临时文件自动删掉).
 2. 152M 行 × 5 列大致对应 **10–15 GB CSV**, 这就是 S4/S7 的真实性能目标, 而不是小样本那种 100 行.
 3. 这个样本 5 列全是 String, 所以 decimal / datetime / currency 的解码分支**仍未被真实数据覆盖**(只有小样本的 `debit`/`credit` 两个 Double 列).S4 的类型细节要么继续只用小样本, 要么再补一份带日期/金额列的模型.
+
+### 11.5 S4 实测：数值列解码
+
+| 项 | 实测值 |
+|---|---|
+| `.idfmeta` 字段宽度 | Kaitai 的 `u8` = **8 字节**(`num_segments` / `records` / `base_id` 都是 8), `u1` 才是 1 字节, `u4` 4 字节 |
+| `debit` 段 | records=100, base_id=1, compression_class=`0xABA5A`(HybridRLE), sub=`0xABA56` → **bit_width=32**, min_data_id=3, has_nulls=false |
+| `.idf` | primary=16 条 `(data_value, repeat)`, 实际只有 `(3, 68)` 与 `(0xFFFFFFFF, 32)`, 后 14 条零填充; sub=17 个 64 位字 |
+| 哨兵规则 | `data_value + 已消费个数 == 0xFFFFFFFF` → 这一段取位打包流, 已确认 |
+| 值换算 | `value = (id + BaseId) / Magnitude`, 本例 BaseId=-3、Magnitude=100；首个位打包 id=25,750,443 → **257,504.4** |
+| 对拍结果 | 与源 CSV(`D:\init\Deaktop\test_data\EasyCsv\xan\GL_TEST.csv`)比多重集：`debit` / `credit` **各 100 行完全一致** |
+
+两个踩过的坑, 记下来省得再来一次：
+
+- 按 `u8`=1 字节读 `.idfmeta` 会立刻错位, 报"标记不匹配 `\<1:CS\\0`"；改成 8 字节后所有字段(records=100、min=max=3/31,350,442)才对上.
+- 前 68 行解出全 0 不是 bug：VertiPaq 为压缩把相同值排在一起, 存储序就是 `0` 在前. 所以**对拍只能比多重集, 不能比逐行顺序**.
 
 ---
 
