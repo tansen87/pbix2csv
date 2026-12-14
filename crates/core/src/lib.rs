@@ -1,6 +1,6 @@
-//! pbix2csv-core：直读 .pbix 文件导出 CSV。
+//! pbix2csv-core: 直读 .pbix 文件导出 CSV.
 //!
-//! 当前进度：S0 容器探针（ZIP 条目 / DataModel 形态 / XPress9 chunk 头）。
+//! 当前进度: S0 容器探针(ZIP 条目 / DataModel 形态 / XPress9 chunk 头).
 
 pub mod abf;
 pub mod container;

@@ -1,7 +1,7 @@
 use std::path::Path;
 
 fn main() {
-    // 注意：不要 canonicalize()，否则 Windows 上会带 \\?\ 前缀，cl.exe 认不出来。
+    // 注意: 不要 canonicalize(), 否则 Windows 上会带 \\?\ 前缀, cl.exe 认不出来.
     let vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -22,7 +22,7 @@ fn main() {
 
     for name in sources {
         let path = src.join(name);
-        assert!(path.exists(), "缺少 C 源码：{}", path.display());
+        assert!(path.exists(), "缺少 C 源码: {}", path.display());
     }
 
     let mut build = cc::Build::new();

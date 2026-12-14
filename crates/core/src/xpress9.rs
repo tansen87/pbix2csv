@@ -1,20 +1,20 @@
-//! XPress9 chunk 容器层 + 解压（S1）。
+//! XPress9 chunk 容器层 + 解压(S1).
 //!
-//! 单线程形态（实测 `testdata/small.pbix`）：
+//! 单线程形态(实测 `testdata/small.pbix`): 
 //!
 //! ```text
-//! [0 .. 102)   签名（UTF-16LE "This backup was created using XPress9 compression." + NUL）
+//! [0 .. 102)   签名(UTF-16LE "This backup was created using XPress9 compression." + NUL)
 //! [102 .. 106) u32  该 chunk 解压后的字节数
-//! [106 .. 110) u32  该 chunk 压缩后的字节数（含 32 字节 node 头）
-//! [110 .. 142) node 头（32 字节，以 0x4e86d72a 开头）
-//! [142 .. ...) 压缩载荷（compressed - 32 字节）
+//! [106 .. 110) u32  该 chunk 压缩后的字节数(含 32 字节 node 头)
+//! [110 .. 142) node 头(32 字节, 以 0x4e86d72a 开头)
+//! [142 .. ...) 压缩载荷(compressed - 32 字节)
 //! ```
 //!
-//! 多线程形态（实测 `testdata/big.pbix`）：签名之后多了 5 个 u64 头，
-//! 再按 group 依次排列 chunk；**同一 group 共享历史窗口，必须顺序解压**。
+//! 多线程形态(实测 `testdata/big.pbix`): 签名之后多了 5 个 u64 头, 
+//! 再按 group 依次排列 chunk；**同一 group 共享历史窗口, 必须顺序解压**.
 //!
-//! 大文件不能整块读进内存，所以解压一律走"流式写入 sink"，需要随机访问时
-//! 落临时文件 + mmap（见 [`decompress_mapped`]）。
+//! 大文件不能整块读进内存, 所以解压一律走"流式写入 sink", 需要随机访问时
+//! 落临时文件 + mmap(见 [`decompress_mapped`]).
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -25,10 +25,10 @@ use pbix2csv_xpress9::Decoder;
 use crate::container::{self, DataModelForm};
 use crate::{Error, Result};
 
-/// XPress9 node 头的魔数。
+/// XPress9 node 头的魔数.
 pub const NODE_MAGIC: u32 = 0x4e86_d72a;
 
-/// node 头固定长度。
+/// node 头固定长度.
 pub const NODE_HEADER_LEN: u32 = 32;
 
 #[derive(Debug, Clone)]
@@ -36,9 +36,9 @@ pub struct ChunkInfo {
     pub index: u32,
     /// chunk 解压后的总字节数
     pub uncompressed: u32,
-    /// chunk 压缩后总字节数，**含** 32 字节 node 头
+    /// chunk 压缩后总字节数, **含** 32 字节 node 头
     pub compressed: u32,
-    /// node 头里 8 个 u32，语义待实测确认，先按字段位输出
+    /// node 头里 8 个 u32, 语义待实测确认, 先按字段位输出
     pub node: [u32; 8],
     pub payload_len: u32,
 }
@@ -49,7 +49,7 @@ impl ChunkInfo {
     }
 }
 
-/// 多线程形态的组头（5 个 u64）。
+/// 多线程形态的组头(5 个 u64).
 #[derive(Debug, Clone, Default)]
 pub struct MultiHeader {
     pub main_chunks_per_thread: u64,
@@ -82,7 +82,7 @@ pub struct Stats {
     pub bytes: u64,
 }
 
-/// 只扫描 chunk 头，不解压。
+/// 只扫描 chunk 头, 不解压.
 pub fn scan<R: Read + ?Sized>(
     reader: &mut R,
     sig_len: usize,
@@ -101,7 +101,7 @@ pub fn scan<R: Read + ?Sized>(
         let multi = read_multi_header(reader)?;
         out.multi = Some(multi.clone());
 
-        // prefix groups 在前，main groups 在后
+        // prefix groups 在前, main groups 在后
         for (threads, per_thread) in [
             (multi.prefix_thread_count, multi.prefix_chunks_per_thread),
             (multi.main_thread_count, multi.main_chunks_per_thread),
@@ -123,7 +123,7 @@ pub fn scan<R: Read + ?Sized>(
         return Ok(out);
     }
 
-    // 单线程：一路读到 EOF
+    // 单线程: 一路读到 EOF
     loop {
         if max_chunks != 0 && out.chunks.len() >= max_chunks {
             out.stopped_early = true;
@@ -146,7 +146,7 @@ fn read_one_chunk<R: Read + ?Sized>(reader: &mut R, index: u32) -> Result<Option
         8 => {}
         got => {
             return Err(Error::Format(format!(
-                "chunk {index} 头部只读到 {got} 字节，文件被截断？"
+                "chunk {index} 头部只读到 {got} 字节, 文件被截断？"
             )))
         }
     }
@@ -156,7 +156,7 @@ fn read_one_chunk<R: Read + ?Sized>(reader: &mut R, index: u32) -> Result<Option
 
     if compressed < NODE_HEADER_LEN {
         return Err(Error::Format(format!(
-            "chunk {index} 的 compressed={compressed} 小于 node 头长度，结构不对"
+            "chunk {index} 的 compressed={compressed} 小于 node 头长度, 结构不对"
         )));
     }
 
@@ -202,7 +202,7 @@ fn read_multi_header<R: Read + ?Sized>(reader: &mut R) -> Result<MultiHeader> {
 // 解压
 // ---------------------------------------------------------------------------
 
-/// 流式解压，边解边写，内存占用与文件大小无关。
+/// 流式解压, 边解边写, 内存占用与文件大小无关.
 pub fn decompress_into<W: Write>(pbix: &Path, sink: &mut W) -> Result<Stats> {
     let prefix = container::read_datamodel_prefix(pbix, 128)?;
     let form = DataModelForm::detect(&prefix);
@@ -210,7 +210,7 @@ pub fn decompress_into<W: Write>(pbix: &Path, sink: &mut W) -> Result<Stats> {
 
     match form {
         DataModelForm::Unknown => Err(Error::Unsupported(
-            "未知的 DataModel 压缩格式（既不是 ABF，也不是 XPress9）".into(),
+            "未知的 DataModel 压缩格式(既不是 ABF, 也不是 XPress9)".into(),
         )),
 
         DataModelForm::AbfRaw => container::with_datamodel(pbix, |_size, reader| {
@@ -263,14 +263,14 @@ pub fn decompress_into<W: Write>(pbix: &Path, sink: &mut W) -> Result<Stats> {
     }
 }
 
-/// 解压到内存（只适合小文件；大文件请用 [`decompress_mapped`]）。
+/// 解压到内存(只适合小文件；大文件请用 [`decompress_mapped`]).
 pub fn decompress_datamodel(pbix: &Path) -> Result<(Vec<u8>, Stats)> {
     let mut buf = Vec::new();
     let stats = decompress_into(pbix, &mut buf)?;
     Ok((buf, stats))
 }
 
-/// 解压到临时文件并 mmap，返回可随机访问的只读视图；Drop 时删除临时文件。
+/// 解压到临时文件并 mmap, 返回可随机访问的只读视图；Drop 时删除临时文件.
 pub fn decompress_mapped(pbix: &Path) -> Result<MappedAbf> {
     let path = temp_abf_path();
     {
@@ -318,7 +318,7 @@ fn temp_abf_path() -> PathBuf {
     std::env::temp_dir().join(format!("pbix2csv-{}-{}.abf", std::process::id(), nanos))
 }
 
-/// 一个 group 共享一份 Xpress9 历史窗口：group 内顺序解，group 之间可并行。
+/// 一个 group 共享一份 Xpress9 历史窗口: group 内顺序解, group 之间可并行.
 fn decompress_groups<R: Read + ?Sized, W: Write>(
     reader: &mut R,
     sink: &mut W,
@@ -399,7 +399,7 @@ fn read_full<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> Result<usize> 
 }
 
 // ---------------------------------------------------------------------------
-// 便捷入口：按文件大小自动选"内存"还是"临时文件 + mmap"
+// 便捷入口: 按文件大小自动选"内存"还是"临时文件 + mmap"
 // ---------------------------------------------------------------------------
 
 pub struct AbfData {
@@ -425,7 +425,7 @@ impl AbfData {
     }
 }
 
-/// 解压 PBIX 里的 DataModel：小于 `memory_limit` 的走内存，否则落临时文件并 mmap。
+/// 解压 PBIX 里的 DataModel: 小于 `memory_limit` 的走内存, 否则落临时文件并 mmap.
 pub fn load_abf(pbix: &Path, memory_limit: u64) -> Result<AbfData> {
     let size = std::fs::metadata(pbix)?.len();
     if size <= memory_limit {

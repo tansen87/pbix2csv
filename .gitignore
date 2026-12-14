@@ -1,8 +1,7 @@
 # 构建产物
 /target/
 
-# 测试数据：体积大、含业务数据，不进仓库
-# （big.pbix 2.2 GB，解压后 2.9 GB；临时 .abf 更大）
+# 测试数据
 /testdata/*.pbix
 /testdata/*.abf
 /testdata/*.abf.d/

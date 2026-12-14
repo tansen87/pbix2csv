@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/cli", "crates/xpress9"]
-# GUI 暂不进 workspace：`gpui-kit` 依赖很重，等 core 稳定（S9）再加进来
+# GUI 暂不进 workspace: `gpui-kit` 依赖很重, 等 core 稳定(S9)再加进来
 exclude = ["crates/gui"]
 default-members = ["crates/core", "crates/cli"]
 

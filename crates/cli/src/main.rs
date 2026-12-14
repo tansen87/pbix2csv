@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 
-/// 小于这个体积的 PBIX 解压到内存，超过就落临时文件 + mmap
+/// 小于这个体积的 PBIX 解压到内存, 超过就落临时文件 + mmap
 const MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Parser)]
@@ -17,23 +17,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 打印容器结构（ZIP 条目、DataModel 形态、XPress9 chunk）
+    /// 打印容器结构(ZIP 条目、DataModel 形态、XPress9 chunk)
     Probe { file: PathBuf },
 
     /// 把 DataModel 解压成 ABF 备份流
     Extract {
         file: PathBuf,
-        /// 输出路径，默认与 pbix 同名的 .abf
+        /// 输出路径, 默认与 pbix 同名的 .abf
         out: Option<PathBuf>,
     },
 
-    /// 解析 ABF 备份清单，可把指定文件导出来
+    /// 解析 ABF 备份清单, 可把指定文件导出来
     Abf {
         file: PathBuf,
-        /// 只导出路径包含该子串的文件，例如 metadata.sqlitedb
+        /// 只导出路径包含该子串的文件, 例如 metadata.sqlitedb
         #[arg(long)]
         extract: Option<String>,
-        /// 导出目录，默认 <pbix>.abf.d
+        /// 导出目录, 默认 <pbix>.abf.d
         #[arg(short, long)]
         out: Option<PathBuf>,
     },
@@ -41,10 +41,10 @@ enum Command {
     /// 列出模型里的表与列
     List {
         file: PathBuf,
-        /// 连内部表（H$...）一起列
+        /// 连内部表(H$...)一起列
         #[arg(long)]
         all: bool,
-        /// 显示存储文件（.dictionary / .idf / .idfmeta）
+        /// 显示存储文件(.dictionary / .idf / .idfmeta)
         #[arg(long)]
         files: bool,
     },
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("错误：{err}");
+            eprintln!("错误: {err}");
             ExitCode::FAILURE
         }
     }
@@ -80,7 +80,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             println!("已解压  {}", out.display());
             println!(
-                "  字节数   {}（{} 字节）",
+                "  字节数   {}({} 字节)",
                 human_bytes(stats.bytes),
                 stats.bytes
             );
@@ -88,7 +88,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "  chunk    {} 个{}",
                 stats.chunks,
                 if stats.groups > 0 {
-                    format!("，{} 个 group", stats.groups)
+                    format!(", {} 个 group", stats.groups)
                 } else {
                     String::new()
                 }
@@ -109,12 +109,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let started = Instant::now();
             let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
             println!(
-                "解压     {}（{} 字节，{} chunk{}，{}）",
+                "解压     {}({} 字节, {} chunk{}, {})",
                 human_bytes(data.stats.bytes),
                 data.stats.bytes,
                 data.stats.chunks,
                 if data.stats.groups > 0 {
-                    format!("，{} group", data.stats.groups)
+                    format!(", {} group", data.stats.groups)
                 } else {
                     String::new()
                 },
@@ -130,7 +130,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("ServerRoot  {}", abf.server_root);
             println!("ObjectName  {}", abf.object_name);
             println!(
-                "备份清单    {} 个文件，合计 {}（{} 字节）",
+                "备份清单    {} 个文件, 合计 {}({} 字节)",
                 abf.entries.len(),
                 human_bytes(total),
                 total
@@ -175,7 +175,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     let path = out_dir.join(&name);
                     std::fs::write(&path, bytes)?;
                     println!(
-                        "已导出  {} → {}（{}，{}）",
+                        "已导出  {} → {}({}, {})",
                         e.path,
                         path.display(),
                         human_bytes(bytes.len() as u64),
@@ -193,7 +193,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             if abf.header.apply_compression {
                 return Err(
-                    "这个模型的 ABF 内部又用 xpress8 压缩过（ApplyCompression=true），S3 还没支持".into(),
+                    "这个模型的 ABF 内部又用 xpress8 压缩过(ApplyCompression=true), S3 还没支持".into(),
                 );
             }
 
@@ -219,15 +219,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     &model.culture
                 },
                 if data.is_mapped() {
-                    "（临时文件 + mmap）"
+                    "(临时文件 + mmap)"
                 } else {
                     ""
                 }
             );
             println!(
-                "表        {} 张{}，合计 {} 行",
+                "表        {} 张{}, 合计 {} 行",
                 user_tables.len(),
-                if all { "（含内部表）" } else { "用户表" },
+                if all { "(含内部表)" } else { "用户表" },
                 model
                     .tables
                     .iter()

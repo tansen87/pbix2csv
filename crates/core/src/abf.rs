@@ -1,16 +1,16 @@
-﻿//! ABF 备份层（S2）：把一个解压后的 DataModel 拆成"文件清单 + 数据偏移"。
+﻿//! ABF 备份层(S2): 把一个解压后的 DataModel 拆成"文件清单 + 数据偏移".
 //!
-//! 结构依据 `testdata/small.pbix` 实测与公开实现（pbixray，MIT）：
+//! 结构依据 `testdata/small.pbix` 实测与公开实现(pbixray, MIT): 
 //!
 //! ```text
 //! [0 .. 74)      BOM + UTF-16LE "STREAM_STORAGE_SIGNATURE_)!@#$%^&*("
-//! [72 .. 72+4096) BackupLogHeader（UTF-16LE XML，页尾用 \0 补齐）
-//! [m_cbOffsetHeader .. +DataSize) VirtualDirectory（UTF-8 XML，一串 BackupFile）
-//! [最后一个 BackupFile 的 m_cbOffsetHeader .. +Size) BackupLog（UTF-8 XML，
-//!                                                  含 FileGroups/FileGroup/FileList）
+//! [72 .. 72+4096) BackupLogHeader(UTF-16LE XML, 页尾用 \0 补齐)
+//! [m_cbOffsetHeader .. +DataSize) VirtualDirectory(UTF-8 XML, 一串 BackupFile)
+//! [最后一个 BackupFile 的 m_cbOffsetHeader .. +Size) BackupLog(UTF-8 XML, 
+//!                                                  含 FileGroups/FileGroup/FileList)
 //! ```
 //!
-//! 文件清单靠 `BackupLog` 的 `StoragePath` 与 `VirtualDirectory` 的 `Path` 对齐。
+//! 文件清单靠 `BackupLog` 的 `StoragePath` 与 `VirtualDirectory` 的 `Path` 对齐.
 
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 const HEADER_OFFSET: usize = 72;
 const HEADER_PAGE: usize = 0x1000;
-/// 头部固定占满第一页；签名占了前 72 字节，所以 XML 部分是 4024 字节。
+/// 头部固定占满第一页；签名占了前 72 字节, 所以 XML 部分是 4024 字节.
 const HEADER_LEN: usize = HEADER_PAGE - HEADER_OFFSET;
 
 #[derive(Debug, Clone, Default)]
@@ -35,12 +35,12 @@ pub struct AbfHeader {
 
 #[derive(Debug, Clone)]
 pub struct AbfEntry {
-    /// 相对路径（已去掉 PersistLocationPath 前缀），形如 `metadata.sqlitedb`
+    /// 相对路径(已去掉 PersistLocationPath 前缀), 形如 `metadata.sqlitedb`
     pub path: String,
     pub storage_path: String,
-    /// 文件实际大小（VirtualDirectory 里记的）
+    /// 文件实际大小(VirtualDirectory 里记的)
     pub size: u64,
-    /// 备份清单里记的大小（用于交叉校验）
+    /// 备份清单里记的大小(用于交叉校验)
     pub size_from_log: u64,
     /// 在 ABF 缓冲区里的偏移
     pub offset: u64,
@@ -175,17 +175,17 @@ fn slice(data: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
         .ok_or_else(|| Error::Format("偏移溢出".into()))?;
     data.get(start..end).ok_or_else(|| {
         Error::Format(format!(
-            "区间越界：offset={offset} size={size}，缓冲区只有 {} 字节",
+            "区间越界: offset={offset} size={size}, 缓冲区只有 {} 字节",
             data.len()
         ))
     })
 }
 
-/// ABF 里三段 XML 的编码并不统一（实测）：
-/// - `BackupLogHeader`：UTF-16LE、无 BOM
-/// - `VirtualDirectory` / `BackupLog`：UTF-8
+/// ABF 里三段 XML 的编码并不统一(实测): 
+/// - `BackupLogHeader`: UTF-16LE、无 BOM
+/// - `VirtualDirectory` / `BackupLog`: UTF-8
 ///
-/// 所以按内容判断，不靠假设。
+/// 所以按内容判断, 不靠假设.
 fn decode_xml(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return decode_utf16(&bytes[2..], true);
@@ -193,7 +193,7 @@ fn decode_xml(bytes: &[u8]) -> String {
     if bytes.starts_with(&[0xFE, 0xFF]) {
         return decode_utf16(&bytes[2..], false);
     }
-    // 无 BOM 的 UTF-16LE：ASCII 的 '<' 后面跟着 0
+    // 无 BOM 的 UTF-16LE: ASCII 的 '<' 后面跟着 0
     if bytes.starts_with(b"<\0") {
         return decode_utf16(bytes, true);
     }
@@ -214,7 +214,7 @@ fn decode_utf16(bytes: &[u8], le: bool) -> String {
         })
         .collect();
 
-    // XML 里不会有 NUL，第一个 NUL 就是补齐区起点
+    // XML 里不会有 NUL, 第一个 NUL 就是补齐区起点
     if let Some(pos) = units.iter().position(|&u| u == 0) {
         units.truncate(pos);
     }
@@ -223,7 +223,7 @@ fn decode_utf16(bytes: &[u8], le: bool) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 极简 XML 树（这些文件都是引擎生成的扁平结构，够用即可）
+// 极简 XML 树(这些文件都是引擎生成的扁平结构, 够用即可)
 // ---------------------------------------------------------------------------
 
 struct Node {
@@ -249,7 +249,7 @@ impl Node {
         self.text(name).map(|t| t.trim() == "true").unwrap_or(false)
     }
 
-    /// 逐层下钻，最后返回该层所有同名子节点。
+    /// 逐层下钻, 最后返回该层所有同名子节点.
     fn list(&self, path: &[&str]) -> Vec<&Node> {
         let mut current: Vec<&Node> = vec![self];
         for (i, name) in path.iter().enumerate() {
@@ -312,7 +312,7 @@ fn parse_xml(src: &str) -> Result<Node> {
                 }
             }
             Ok(Event::Eof) => break,
-            Err(e) => return Err(Error::Format(format!("ABF XML 解析失败：{e}"))),
+            Err(e) => return Err(Error::Format(format!("ABF XML 解析失败: {e}"))),
             _ => {}
         }
         buf.clear();

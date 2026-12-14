@@ -14,7 +14,7 @@ pub enum Error {
     #[error("{0}")]
     Format(String),
 
-    #[error("不支持：{0}")]
+    #[error("不支持: {0}")]
     Unsupported(String),
 }
 

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Xpress9 解码器的 FFI 封装（C 参考实现来自 vendor/xpress9，MIT）"
+description = "Xpress9 解码器的 FFI 封装(C 参考实现来自 vendor/xpress9, MIT)"
 build = "build.rs"
 
 [dependencies]

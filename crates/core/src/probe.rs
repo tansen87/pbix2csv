@@ -1,4 +1,4 @@
-//! S0 探针：把 PBIX 的容器结构打印成人能看的样子。
+//! S0 探针: 把 PBIX 的容器结构打印成人能看的样子.
 
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,7 @@ use crate::container::{self, DataModelForm, EntryInfo};
 use crate::xpress9::{self, ChunkInfo, MultiHeader};
 use crate::Result;
 
-/// 只扫前几个 chunk 就够了：大文件有上千个 chunk，全扫要读几个 GB。
+/// 只扫前几个 chunk 就够了: 大文件有上千个 chunk, 全扫要读几个 GB.
 const SCAN_CHUNKS: usize = 8;
 
 #[derive(Debug)]
@@ -21,7 +21,7 @@ pub struct ProbeReport {
 pub struct DataModelInfo {
     /// 在 ZIP 里的大小
     pub zip_size: u64,
-    /// ZIP 里压缩后的大小（等于 zip_size 说明是 STORED）
+    /// ZIP 里压缩后的大小(等于 zip_size 说明是 STORED)
     pub zip_compressed: u64,
     pub form: DataModelForm,
     pub signature_len: usize,
@@ -37,13 +37,13 @@ impl ProbeReport {
     pub fn render(&self) -> String {
         let mut s = String::new();
         s.push_str(&format!(
-            "文件  {}\n      大小 {}（{} 字节）\n",
+            "文件  {}\n      大小 {}({} 字节)\n",
             self.path.display(),
             human_bytes(self.file_size),
             self.file_size
         ));
 
-        s.push_str(&format!("\nZIP 条目（{}）\n", self.entries.len()));
+        s.push_str(&format!("\nZIP 条目({})\n", self.entries.len()));
         for e in &self.entries {
             let note = if e.compressed >= e.size {
                 "STORED"
@@ -59,7 +59,7 @@ impl ProbeReport {
         }
 
         match &self.datamodel {
-            None => s.push_str("\nDataModel  未找到（这不是 PBIX，或条目名不同）\n"),
+            None => s.push_str("\nDataModel  未找到(这不是 PBIX, 或条目名不同)\n"),
             Some(dm) => {
                 s.push_str("\nDataModel\n");
                 s.push_str(&format!("  形态         {}\n", dm.form.label()));
@@ -68,11 +68,11 @@ impl ProbeReport {
                 }
                 s.push_str(&format!("  签名长度     {} 字节\n", dm.signature_len));
                 s.push_str(&format!(
-                    "  ZIP 内       {}（压缩后 {}，{}）\n",
+                    "  ZIP 内       {}(压缩后 {}, {})\n",
                     human_bytes(dm.zip_size),
                     human_bytes(dm.zip_compressed),
                     if dm.zip_compressed >= dm.zip_size {
-                        "STORED，未再压缩"
+                        "STORED, 未再压缩"
                     } else {
                         "DEFLATE"
                     }
@@ -84,7 +84,7 @@ impl ProbeReport {
                     s.push_str(&format!(
                         "  chunk 数     {}{}\n",
                         dm.chunks.len(),
-                        if dm.stopped_early { "（提前停止）" } else { "" }
+                        if dm.stopped_early { "(提前停止)" } else { "" }
                     ));
                     if let Some(multi) = &dm.multi {
                     s.push_str(&format!(
@@ -101,7 +101,7 @@ impl ProbeReport {
                     ));
                 } else {
                     s.push_str(&format!(
-                        "  解压后合计   {}（{} 字节）\n",
+                        "  解压后合计   {}({} 字节)\n",
                         human_bytes(dm.total_uncompressed),
                         dm.total_uncompressed
                     ));

@@ -1,7 +1,7 @@
-//! 元数据层（S3）：读 `metadata.sqlitedb`，把"表 → 列 → 存储文件"讲清楚。
+//! 元数据层(S3): 读 `metadata.sqlitedb`, 把"表 → 列 → 存储文件"讲清楚.
 //!
-//! 依据实测（`testdata/small.pbix` 的 metadata.sqlitedb，68 张表）：
-//! 表名不带 `TMSCHEMA_` 前缀，直接是 `Table` / `Column` / `ColumnStorage` …
+//! 依据实测(`testdata/small.pbix` 的 metadata.sqlitedb, 68 张表): 
+//! 表名不带 `TMSCHEMA_` 前缀, 直接是 `Table` / `Column` / `ColumnStorage` …
 //!
 //! ```text
 //! Table (ID, Name, IsHidden, SystemFlags)
@@ -15,8 +15,8 @@
 //!                  └─ SegmentStorage.StorageFileID → StorageFile (.idfmeta)
 //! ```
 //!
-//! `Column.Type`：1=数据列，2=计算列，3=RowNumber（内部），4=计算表列。
-//! `ExplicitDataType == 1` 表示 Automatic，真实类型在 `InferredDataType`。
+//! `Column.Type`: 1=数据列, 2=计算列, 3=RowNumber(内部), 4=计算表列.
+//! `ExplicitDataType == 1` 表示 Automatic, 真实类型在 `InferredDataType`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -74,11 +74,11 @@ pub struct ColumnInfo {
     pub ty: AmoType,
     pub hidden: bool,
     pub position: i64,
-    /// 字典文件（`.dictionary`），字符串列才有
+    /// 字典文件(`.dictionary`), 字符串列才有
     pub dictionary: Option<String>,
-    /// 数据段文件（`.idf`），多分区会有多个
+    /// 数据段文件(`.idf`), 多分区会有多个
     pub data_files: Vec<String>,
-    /// 段元数据文件（`.idfmeta`）
+    /// 段元数据文件(`.idfmeta`)
     pub meta_files: Vec<String>,
 }
 
@@ -87,7 +87,7 @@ pub struct TableInfo {
     pub id: i64,
     pub name: String,
     pub hidden: bool,
-    /// `SystemFlags != 0`：内部表（`H$...` 这类层次结构存储）
+    /// `SystemFlags != 0`: 内部表(`H$...` 这类层次结构存储)
     pub system: bool,
     pub rows: u64,
     pub columns: Vec<ColumnInfo>,
@@ -100,9 +100,9 @@ pub struct Model {
 }
 
 impl Model {
-    /// 从一个 `metadata.sqlitedb` 的字节流打开模型。
+    /// 从一个 `metadata.sqlitedb` 的字节流打开模型.
     ///
-    /// rusqlite 只接受路径，所以先落一个临时文件；SQLite 本身是只读打开的。
+    /// rusqlite 只接受路径, 所以先落一个临时文件；SQLite 本身是只读打开的.
     pub fn open(bytes: &[u8]) -> Result<Self> {
         let temp = TempFile::new()?;
         fs::write(temp.path(), bytes)?;
@@ -111,7 +111,7 @@ impl Model {
             temp.path(),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| Error::Format(format!("打开 metadata.sqlitedb 失败：{e}")))?;
+        .map_err(|e| Error::Format(format!("打开 metadata.sqlitedb 失败: {e}")))?;
 
         let culture: String = conn
             .query_row("SELECT COALESCE(Culture, '') FROM Model LIMIT 1", [], |r| {
@@ -207,7 +207,7 @@ fn load_columns(conn: &Connection, table_id: i64) -> Result<Vec<ColumnInfo>> {
     Ok(out)
 }
 
-/// 取某一列的存储文件：字典、`.idf`、`.idfmeta`。
+/// 取某一列的存储文件: 字典、`.idf`、`.idfmeta`.
 fn load_storage(
     conn: &Connection,
     column_name: &str,
@@ -250,7 +250,7 @@ fn load_storage(
         }
     }
 
-    // 字典一般不在 ColumnPartitionStorage 里，单独查一次更稳
+    // 字典一般不在 ColumnPartitionStorage 里, 单独查一次更稳
     if dict.is_none() {
         dict = conn
             .query_row(
