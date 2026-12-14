@@ -1,4 +1,4 @@
-﻿//! 主界面。
+//! 主界面。
 //!
 //! 一个窗口做一件事: 选 pbix → 选表与列 → 导出。所有耗时操作都交给 `worker` 线程,
 //! 这里只维护阶段状态和要显示的内容。
@@ -105,15 +105,28 @@ pub struct PbixApp {
     settings: Settings,
     file: Option<PathBuf>,
     tables: Vec<TableView>,
+    /// 右侧栏正在看哪张表的列; 与"要导出哪些表"是两件事
     selected: Option<usize>,
+    /// 与 `tables` 对齐: 这张表要不要导出
+    included: Vec<bool>,
     /// 与 `tables[i].columns` 对齐的勾选状态
     choice: Vec<Vec<bool>>,
+    /// 每张表上次导出的结果, 用来在列表里打标记
+    exported: Vec<Option<ExportSummary>>,
+    /// 本次批量导出要跑的表(下标), 以及跑到第几个
+    queue: Vec<usize>,
+    queue_pos: usize,
+    /// 正在写的那张表
+    current_table: Option<usize>,
+    /// 本批已写出的总字节
+    batch_bytes: u64,
+    /// 本批已经写完几张
+    batch_tables: usize,
     stage: Stage,
     rows_done: u64,
     rows_total: u64,
     segment: usize,
     segments: usize,
-    summary: Option<ExportSummary>,
     error: Option<String>,
     /// 一次性提示（例如"已取消"），下次操作时清掉
     notice: Option<String>,
@@ -148,13 +161,19 @@ impl PbixApp {
             file: None,
             tables: Vec::new(),
             selected: None,
+            included: Vec::new(),
             choice: Vec::new(),
+            exported: Vec::new(),
+            queue: Vec::new(),
+            queue_pos: 0,
+            current_table: None,
+            batch_bytes: 0,
+            batch_tables: 0,
             stage: Stage::Empty,
             rows_done: 0,
             rows_total: 0,
             segment: 0,
             segments: 0,
-            summary: None,
             error: None,
             notice: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -301,8 +320,14 @@ impl PbixApp {
         self.file = Some(path.clone());
         self.tables.clear();
         self.selected = None;
+        self.included.clear();
         self.choice.clear();
-        self.summary = None;
+        self.exported.clear();
+        self.queue.clear();
+        self.queue_pos = 0;
+        self.current_table = None;
+        self.batch_bytes = 0;
+        self.batch_tables = 0;
         self.error = None;
         self.notice = None;
         self.rows_done = 0;
@@ -320,36 +345,9 @@ impl PbixApp {
         cx.notify();
     }
 
-    fn choose_output(&mut self, cx: &mut Context<Self>) {
-        let Some(table) = self.selected_table() else {
-            return;
-        };
-        let table_name = table.name.clone();
-
-        let directory = self
-            .settings
-            .last_dir
-            .clone()
-            .or_else(|| self.file.as_deref().and_then(Path::parent).map(Path::to_path_buf))
-            .unwrap_or_default();
-        let suggested = format!("{}.csv", safe_file_stem(&table_name));
-
-        let rx = cx.prompt_for_new_path(&directory, Some(&suggested));
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let _ = this.update(cx, |view, cx| view.export(table_name, path, cx));
-            }
-        })
-        .detach();
-    }
-
-    fn export(&mut self, table: String, out: PathBuf, cx: &mut Context<Self>) {
-        let Some(table_ix) = self.selected else {
-            return;
-        };
-
-        let columns: Vec<String> = self
-            .visible_columns(table_ix)
+    /// 这张表要导出的列名; 空的说明一列都没勾。
+    fn columns_of(&self, table_ix: usize) -> Vec<String> {
+        self.visible_columns(table_ix)
             .into_iter()
             .filter(|(col, _)| {
                 self.choice
@@ -359,20 +357,128 @@ impl PbixApp {
                     .unwrap_or(false)
             })
             .map(|(_, row)| row.name)
-            .collect();
+            .collect()
+    }
 
-        if columns.is_empty() {
-            self.error = Some("至少选一列".into());
+    fn included_indices(&self) -> Vec<usize> {
+        self.included
+            .iter()
+            .enumerate()
+            .filter(|(_, on)| **on)
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+
+    fn included_count(&self) -> usize {
+        self.included.iter().filter(|on| **on).count()
+    }
+
+    /// 勾选/取消一张表。
+    fn toggle_table(&mut self, table_ix: usize, value: bool, cx: &mut Context<Self>) {
+        if let Some(slot) = self.included.get_mut(table_ix) {
+            *slot = value;
+        }
+        if value {
+            self.selected = Some(table_ix);
+        }
+        cx.notify();
+    }
+
+    fn set_all_tables(&mut self, value: bool, cx: &mut Context<Self>) {
+        for slot in self.included.iter_mut() {
+            *slot = value;
+        }
+        cx.notify();
+    }
+
+    /// 导出所有勾选的表: 不弹路径框, 直接写到 pbix 同目录的 `p2c_表名.csv`。
+    fn export_included(&mut self, cx: &mut Context<Self>) {
+        if self.stage == Stage::Exporting || self.stage == Stage::Loading {
+            return;
+        }
+
+        let picked = self.included_indices();
+        if picked.is_empty() {
+            self.error = Some("至少勾一张表".into());
             cx.notify();
             return;
         }
 
-        if let Some(dir) = out.parent() {
-            self.settings.last_dir = Some(dir.to_path_buf());
+        for ix in &picked {
+            if self.columns_of(*ix).is_empty() {
+                let name = self
+                    .tables
+                    .get(*ix)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+                self.error = Some(format!("「{name}」一列都没勾"));
+                self.selected = Some(*ix);
+                cx.notify();
+                return;
+            }
         }
+
+        if self.file.as_deref().and_then(Path::parent).is_none() {
+            self.error = Some("找不到 pbix 所在目录".into());
+            cx.notify();
+            return;
+        }
+
         self.settings.null_text = self.null_input.read(cx).value().to_string();
         self.settings.save();
 
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_requested = false;
+        self.batch_tables = 0;
+        self.error = None;
+        self.notice = None;
+        self.batch_bytes = 0;
+        self.queue = picked;
+        self.queue_pos = 0;
+        self.rows_done = 0;
+        self.rows_total = 0;
+        self.segment = 0;
+        self.segments = 0;
+        self.stage = Stage::Exporting;
+
+        self.stopwatch
+            .update(cx, |stopwatch, cx| stopwatch.start("导出", cx));
+        self.start_next(cx);
+        self.start_polling(cx);
+        cx.notify();
+    }
+
+    /// 把队列里的下一张表交给后台线程; 队列空了就收尾。
+    fn start_next(&mut self, cx: &mut Context<Self>) {
+        let Some(&table_ix) = self.queue.get(self.queue_pos) else {
+            self.finish_batch(cx);
+            return;
+        };
+
+        let Some(dir) = self
+            .file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+        else {
+            self.error = Some("找不到 pbix 所在目录".into());
+            self.stage = Stage::Ready;
+            self.queue.clear();
+            self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
+            return;
+        };
+
+        let name = self
+            .tables
+            .get(table_ix)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let out = dir.join(format!("p2c_{}.csv", safe_file_stem(&name)));
+
+        // 同名文件先删掉: 免得旧文件比新结果长, 尾巴留在那里变成脏数据
+        let _ = std::fs::remove_file(&out);
+
+        let columns = self.columns_of(table_ix);
         let csv = CsvOptions {
             quote_all: self.settings.quote_all,
             crlf: self.settings.crlf,
@@ -380,27 +486,32 @@ impl PbixApp {
             ..Default::default()
         };
 
-        self.cancel = Arc::new(AtomicBool::new(false));
-        self.cancel_requested = false;
-        self.summary = None;
-        self.error = None;
-        self.notice = None;
         self.rows_done = 0;
-        self.rows_total = self.selected_table().map(|t| t.rows).unwrap_or(0);
+        self.rows_total = self.tables.get(table_ix).map(|t| t.rows).unwrap_or(0);
         self.segment = 0;
         self.segments = 0;
-        self.stage = Stage::Exporting;
+        self.current_table = Some(table_ix);
 
-        self.stopwatch
-            .update(cx, |stopwatch, cx| stopwatch.start("导出", cx));
         self.worker.send(Command::Export {
-            table,
+            table: name,
             columns,
             out,
             cancel: self.cancel.clone(),
             csv,
         });
-        self.start_polling(cx);
+        cx.notify();
+    }
+
+    fn finish_batch(&mut self, cx: &mut Context<Self>) {
+        let count = self.queue.len();
+        self.stage = Stage::Done;
+        self.current_table = None;
+        self.queue.clear();
+        self.queue_pos = 0;
+        self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
+        if count > 1 {
+            self.notice = Some(format!("已导出 {count} 张表，都在 pbix 同目录"));
+        }
         cx.notify();
     }
 
@@ -453,6 +564,8 @@ impl PbixApp {
                         .iter()
                         .map(|t| vec![true; t.columns.len()])
                         .collect();
+                    self.included = vec![true; tables.len()];
+                    self.exported = vec![None; tables.len()];
                     self.tables = tables;
                     self.selected = if self.tables.is_empty() { None } else { Some(0) };
                     self.stage = Stage::Ready;
@@ -472,28 +585,55 @@ impl PbixApp {
                     self.segments = segments;
                 }
                 Event::Exported(summary) => {
+                    let done_ix = self.current_table;
+
                     if summary.cancelled {
                         // 半截文件没有任何价值, 直接删掉, 免得被当成结果
                         let _ = std::fs::remove_file(&summary.out);
                         self.rows_done = 0;
                         self.stage = Stage::Ready;
                         self.error = None;
-                        self.summary = None;
                         self.notice = Some("已取消，未完成的文件已删除".into());
+                        self.queue.clear();
+                        self.queue_pos = 0;
+                        self.current_table = None;
+                        finished = true;
                     } else {
+                        self.batch_bytes += summary.bytes;
+                        self.batch_tables += 1;
                         self.rows_done = summary.rows;
-                        self.summary = Some(summary);
-                        self.stage = Stage::Done;
+                        if let Some(ix) = done_ix {
+                            if let Some(slot) = self.exported.get_mut(ix) {
+                                *slot = Some(summary);
+                            }
+                        }
+
+                        self.queue_pos += 1;
+                        if self.queue_pos < self.queue.len() {
+                            // 还有下一张: 接着派, 轮询不停
+                            self.start_next(cx);
+                        } else {
+                            self.finish_batch(cx);
+                            finished = true;
+                        }
                     }
-                    finished = true;
                 }
                 Event::Failed { stage, message } => {
-                    self.error = Some(format!("{stage}失败：{message}"));
+                    let left = self.queue.len().saturating_sub(self.queue_pos + 1);
+                    let suffix = if left > 0 {
+                        format!("（还有 {left} 张表没导出）")
+                    } else {
+                        String::new()
+                    };
+                    self.error = Some(format!("{stage}失败：{message}{suffix}"));
                     self.stage = if self.tables.is_empty() {
                         Stage::Empty
                     } else {
                         Stage::Ready
                     };
+                    self.queue.clear();
+                    self.queue_pos = 0;
+                    self.current_table = None;
                     finished = true;
                 }
             }
@@ -529,14 +669,26 @@ impl PbixApp {
                 None => "模型里没有可导出的表".into(),
             },
             Stage::Exporting => {
+                let nth = self.queue_pos + 1;
+                let of = self.queue.len();
+                let name = self
+                    .current_table
+                    .and_then(|ix| self.tables.get(ix))
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+
                 if self.cancel_requested {
                     format!("正在取消 · 已写 {} 行", count(self.rows_done))
                 } else if self.segments == 0 {
                     // 还在建流, 段数要等第一段写完才知道
-                    format!("{} / {} 行", count(self.rows_done), count(self.rows_total))
+                    format!(
+                        "导出 {nth}/{of} · {name} · {} / {} 行",
+                        count(self.rows_done),
+                        count(self.rows_total)
+                    )
                 } else {
                     format!(
-                        "{} / {} 行 · 段 {} / {}",
+                        "导出 {nth}/{of} · {name} · {} / {} 行 · 段 {} / {}",
                         count(self.rows_done),
                         count(self.rows_total),
                         self.segment,
@@ -544,15 +696,11 @@ impl PbixApp {
                     )
                 }
             }
-            Stage::Done => match &self.summary {
-                Some(s) => format!(
-                    "已写出 {} 行 · {} · {:.1} 秒",
-                    count(s.rows),
-                    bytes(s.bytes),
-                    s.elapsed.as_secs_f64()
-                ),
-                None => "导出完成".into(),
-            },
+            Stage::Done => format!(
+                "已导出 {} 张表 · {}",
+                self.batch_tables,
+                bytes(self.batch_bytes)
+            ),
         }
     }
 }
@@ -1047,13 +1195,65 @@ impl PbixApp {
         }
 
         for (ix, table) in self.tables.iter().enumerate() {
-            let selected = self.selected == Some(ix);
-            let mut row = div()
-                .id(("table-row", ix))
+            let focused = self.selected == Some(ix);
+            let included = self.included.get(ix).copied().unwrap_or(false);
+            let mark = self.exported.get(ix).cloned().flatten();
+            let writing = self.stage == Stage::Exporting && self.current_table == Some(ix);
+
+            let mut text = div()
                 .flex()
                 .flex_col()
                 .gap_1()
-                .px_3()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(table.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} 行 · {} 列", count(table.rows), table.columns.len())),
+                );
+
+            // 导出的那张表在这里留个记号: 什么时候导的、用了多久
+            if writing {
+                text = text.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().foreground)
+                        .child("正在导出"),
+                );
+            } else if let Some(summary) = &mark {
+                text = text.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(Icon::new(IconName::Check).xsmall())
+                        .child(format!(
+                            "已导出 · {} · {}",
+                            format_uptime(summary.elapsed),
+                            bytes(summary.bytes)
+                        )),
+                );
+            }
+
+            let mut row = div()
+                .id(("table-row", ix))
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_2()
                 .py_2()
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
@@ -1062,15 +1262,19 @@ impl PbixApp {
                     view.selected = Some(ix);
                     cx.notify();
                 }))
-                .child(div().text_sm().child(table.name.clone()))
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(format!("{} 行 · {} 列", count(table.rows), table.columns.len())),
-                );
+                    div().pt_1().child(
+                        Checkbox::new(("table-include", ix))
+                            .checked(included)
+                            .disabled(self.stage == Stage::Exporting)
+                            .on_click(cx.listener(move |view, value: &bool, _, cx| {
+                                view.toggle_table(ix, *value, cx);
+                            })),
+                    ),
+                )
+                .child(text);
 
-            if selected {
+            if focused {
                 row = row.bg(cx.theme().selection);
             }
             list = list.child(row);
@@ -1087,10 +1291,33 @@ impl PbixApp {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap_1()
                     .px_4()
                     .h_10()
-                    .child(div().text_xs().text_color(muted).child("表")),
+                    .child(div().text_xs().text_color(muted).child("表"))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{} / {}", self.included_count(), self.tables.len())),
+                    )
+                    .child(
+                        Button::new("tables-all")
+                            .ghost()
+                            .xsmall()
+                            .label("全选")
+                            .disabled(self.stage == Stage::Exporting)
+                            .on_click(cx.listener(|view, _, _, cx| view.set_all_tables(true, cx))),
+                    )
+                    .child(
+                        Button::new("tables-none")
+                            .ghost()
+                            .xsmall()
+                            .label("全不选")
+                            .disabled(self.stage == Stage::Exporting)
+                            .on_click(cx.listener(|view, _, _, cx| view.set_all_tables(false, cx))),
+                    ),
             )
             .child(
                 div()
@@ -1142,7 +1369,22 @@ impl PbixApp {
                     .text_xs()
                     .text_color(muted)
                     .child(format!("已选 {picked} / {total}")),
-            )
+            );
+
+        // 表没勾时列清单照样能看能改, 但要说清楚它这次不导出
+        let excluded = table_ix
+            .map(|ix| !self.included.get(ix).copied().unwrap_or(false))
+            .unwrap_or(false);
+        if excluded {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger.opacity(0.8))
+                    .child("该表不导出"),
+            );
+        }
+
+        let mut header = header
             .child(div().flex_1())
             .child(
                 Checkbox::new("show-hidden")
@@ -1270,8 +1512,15 @@ impl PbixApp {
         let muted = cx.theme().muted_foreground;
 
         let busy = self.stage == Stage::Exporting;
+        let included = self.included_count();
+        // 勾了表还不够, 每张勾上的表都要至少有一列
+        let all_have_columns = self
+            .included_indices()
+            .iter()
+            .all(|ix| !self.columns_of(*ix).is_empty());
         let can_export = (self.stage == Stage::Ready || self.stage == Stage::Done)
-            && self.selected_column_count() > 0;
+            && included > 0
+            && all_have_columns;
 
         let mut left = div().flex().flex_col().flex_1().min_w_0().gap_1();
         left = left.child(div().text_sm().text_color(muted).child(self.status_line()));
@@ -1306,9 +1555,13 @@ impl PbixApp {
         actions = actions.child(
             Button::new("export")
                 .primary()
-                .label("导出 CSV…")
+                .label(match included {
+                    0 => "导出".to_string(),
+                    1 => "导出 CSV".to_string(),
+                    n => format!("导出 {n} 张表"),
+                })
                 .disabled(!can_export || busy)
-                .on_click(cx.listener(|view, _, _, cx| view.choose_output(cx))),
+                .on_click(cx.listener(|view, _, _, cx| view.export_included(cx))),
         );
 
         div()
