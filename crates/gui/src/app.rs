@@ -971,8 +971,13 @@ impl PbixApp {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag),
                     )
-                    // 解析/导出的耗时放这儿: 不占内容区, 也不用等提示条出现
-                    .child(self.stopwatch.clone())
+                    // 解析耗时留在这里(那会儿还没有提示条); 导出的耗时在提示条里显示,
+                    // 同一个实体只在其中一处出现, 不会重复
+                    .child(if self.stage == Stage::Loading {
+                        self.stopwatch.clone().into_any_element()
+                    } else {
+                        div().into_any_element()
+                    })
                     .child(
                         Button::new("choose-file")
                             .ghost()
@@ -1717,7 +1722,9 @@ impl PbixApp {
                             .truncate()
                             .text_sm()
                             .child(title),
-                    ),
+                    )
+                    // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
+                    .child(self.stopwatch.clone()),
             );
 
         if exporting {
