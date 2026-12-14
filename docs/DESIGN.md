@@ -562,6 +562,8 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`�
 
 `status_line()` 拆成 `toast_title()` / `toast_detail()`: 前者是提示条第一行(导出中/完成/失败/已取消), 后者只在导出中有内容(建流报列、写行报行数)。`toast_open` 控制显隐, 在开始导出、失败、取消、收尾四处置 true。
 
+**滚动条只留滑块**: 默认的槽会带一层比卡片略深的底色, 在卡边上就是一条灰带。两处滚动条都加 `.styles(|s| s.track(|t| t.bg(surface).border_color(surface)).track_hover(..).track_active(..))`, 三种状态的槽都填卡片色(`theme.secondary`), 边框也同色——这样右边只剩那根滑块, 和卡片背景连成一片。实测取色: 列表右侧 `211,203,186`(滑块) 与 `250,248,243`(卡片), 中间的槽不再是第三色。
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)
