@@ -448,6 +448,9 @@ pbix2csv │ (拖拽区, 路径居中) │ −  □  ×
 - `w_28` 这类宽度档不存在(只有 24 / 32), 直接编译期报 "no method named `w_28`".
 - `Scrollbar` 必须和滚动容器放在同一个 `relative()` 父节点里, 它按 handle 上报的视口 bounds 自己定位; 挂到外层就不跟随.
 - 自绘标题栏之后窗口没有系统描边, 最大化时内容贴屏幕边缘, 这是预期行为(Peek 同样处理), 不需要额外补 padding.
+- **工作区切到 edition 2024 后, `extern "C" { }` 必须写成 `unsafe extern "C" { }`**, 否则 `xpress9` / `xmhuffman` 两个 FFI crate 直接编译失败("extern blocks must be unsafe"). 这跟工具链版本无关, 是 edition 规则.
+
+**状态栏右侧的运行时长**: `x时y分z秒`, 每秒跳一次. 实现成一个独立的 `Uptime` 实体——它自己 `cx.notify()`, 只有这一小块重绘, 不会带着上千行的列清单每秒钟重排一遍. 计时用 200ms 轮询比较"当前整秒是否变了", 而不是整秒 `sleep`, 这样跳字落在真实秒边界上, 长时间跑也不会累积漂移.
 
 ---
 

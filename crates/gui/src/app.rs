@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -119,6 +119,7 @@ pub struct PbixApp {
     cancel_requested: bool,
     polling: bool,
     null_input: Entity<InputState>,
+    uptime: Entity<Uptime>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
     _window_closed: Subscription,
@@ -136,6 +137,8 @@ impl PbixApp {
                 .placeholder("空")
                 .default_value(null_text)
         });
+
+        let uptime = cx.new(Uptime::new);
 
         Self {
             worker: Arc::new(Worker::spawn()),
@@ -156,6 +159,7 @@ impl PbixApp {
             cancel_requested: false,
             polling: false,
             null_input,
+            uptime,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
@@ -545,6 +549,62 @@ struct ColumnRow {
     name: String,
     ty: String,
     hidden: bool,
+}
+
+/// 本次运行的时长。
+///
+/// 单独一个实体: 每秒的重绘只落在这一小块上, 不会带着上千行的列清单一起重排。
+/// 200ms 轮询而不是整秒 sleep, 是为了让跳字落在真实秒边界上, 长期跑也不会漂。
+struct Uptime {
+    started: Instant,
+}
+
+impl Uptime {
+    fn new(cx: &mut Context<Self>) -> Self {
+        cx.spawn(async move |this, cx| {
+            let mut shown = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+
+                let Ok(secs) = this.update(cx, |view, _| view.started.elapsed().as_secs()) else {
+                    break;
+                };
+                if secs != shown {
+                    shown = secs;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Render for Uptime {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .text_xs()
+            .text_color(muted)
+            .child(format_uptime(self.started.elapsed()))
+    }
+}
+
+fn format_uptime(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    format!(
+        "{}时{}分{}秒",
+        total / 3600,
+        (total % 3600) / 60,
+        total % 60
+    )
 }
 
 impl Render for PbixApp {
@@ -1058,6 +1118,7 @@ impl PbixApp {
             .border_t_1()
             .border_color(border)
             .child(left)
+            .child(self.uptime.clone())
             .child(actions)
     }
 }

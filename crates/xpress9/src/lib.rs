@@ -16,7 +16,8 @@ struct Xpress9Context {
     encoder: *mut c_void,
 }
 
-extern "C" {
+// edition 2024 起 `extern` 块必须显式 `unsafe`
+unsafe extern "C" {
     fn Initialize() -> *mut Xpress9Context;
     fn Terminate(context: *mut Xpress9Context);
     fn Decompress(

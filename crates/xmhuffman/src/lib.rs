@@ -13,7 +13,8 @@ use std::os::raw::c_uint;
 const MAX_CODE_LEN: u32 = 15;
 const TABLE_SIZE: usize = 1 << MAX_CODE_LEN;
 
-extern "C" {
+// edition 2024 起 `extern` 块必须显式 `unsafe`
+unsafe extern "C" {
     fn xmh_decompress_encode_array(in128: *const u8, out256: *mut u8);
     fn xmh_swap_pairs(in_buf: *const u8, out_buf: *mut u8, n: usize);
     fn xmh_build_table(
