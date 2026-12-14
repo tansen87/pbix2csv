@@ -127,6 +127,8 @@ pub struct PbixApp {
     rows_total: u64,
     segment: usize,
     segments: usize,
+    /// 建流阶段: 正在准备第几列(共几列)、列名; None 表示已经在写行了
+    preparing: Option<(usize, usize, String)>,
     error: Option<String>,
     /// 一次性提示（例如"已取消"），下次操作时清掉
     notice: Option<String>,
@@ -174,6 +176,7 @@ impl PbixApp {
             rows_total: 0,
             segment: 0,
             segments: 0,
+            preparing: None,
             error: None,
             notice: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -439,6 +442,7 @@ impl PbixApp {
         self.rows_total = 0;
         self.segment = 0;
         self.segments = 0;
+        self.preparing = None;
         self.stage = Stage::Exporting;
 
         self.stopwatch
@@ -490,6 +494,9 @@ impl PbixApp {
         self.rows_total = self.tables.get(table_ix).map(|t| t.rows).unwrap_or(0);
         self.segment = 0;
         self.segments = 0;
+        // 一开局就是建流阶段: 先给个"准备列 1/N", 别让界面停在 0 / 总数 行上
+        let columns_count = columns.len();
+        self.preparing = Some((1, columns_count, String::new()));
         self.current_table = Some(table_ix);
 
         self.worker.send(Command::Export {
@@ -571,6 +578,13 @@ impl PbixApp {
                     self.stage = Stage::Ready;
                     finished = true;
                 }
+                Event::Preparing {
+                    column,
+                    columns,
+                    name,
+                } => {
+                    self.preparing = Some((column, columns, name));
+                }
                 Event::Progress {
                     rows,
                     total,
@@ -583,6 +597,8 @@ impl PbixApp {
                     }
                     self.segment = segment;
                     self.segments = segments;
+                    // 开始写行了, 建流那一段的提示就该让位给行数
+                    self.preparing = None;
                 }
                 Event::Exported(summary) => {
                     let done_ix = self.current_table;
@@ -671,7 +687,7 @@ impl PbixApp {
             Stage::Exporting => {
                 let nth = self.queue_pos + 1;
                 let of = self.queue.len();
-                let name = self
+                let table_name = self
                     .current_table
                     .and_then(|ix| self.tables.get(ix))
                     .map(|t| t.name.clone())
@@ -679,16 +695,27 @@ impl PbixApp {
 
                 if self.cancel_requested {
                     format!("正在取消 · 已写 {} 行", count(self.rows_done))
+                } else if let Some((column, columns, col_name)) = &self.preparing {
+                    // 建流阶段: 读字典与段索引, 这段没有行数可报, 只能报进度在哪一列
+                    if col_name.is_empty() {
+                        format!(
+                            "导出 {nth}/{of} · {table_name} · 正在准备第 {column}/{columns} 列"
+                        )
+                    } else {
+                        format!(
+                            "导出 {nth}/{of} · {table_name} · 正在准备第 {column}/{columns} 列 {col_name}（读字典、段索引）"
+                        )
+                    }
                 } else if self.segments == 0 {
-                    // 还在建流, 段数要等第一段写完才知道
+                    // 段数要等第一段写完才知道
                     format!(
-                        "导出 {nth}/{of} · {name} · {} / {} 行",
+                        "导出 {nth}/{of} · {table_name} · {} / {} 行",
                         count(self.rows_done),
                         count(self.rows_total)
                     )
                 } else {
                     format!(
-                        "导出 {nth}/{of} · {name} · {} / {} 行 · 段 {} / {}",
+                        "导出 {nth}/{of} · {table_name} · {} / {} 行 · 段 {} / {}",
                         count(self.rows_done),
                         count(self.rows_total),
                         self.segment,
@@ -1528,7 +1555,12 @@ impl PbixApp {
         if self.stage == Stage::Loading {
             left = left.child(Progress::new("busy").loading(true).value(0.));
         } else if busy {
-            left = left.child(Progress::new("export").value(self.percent()));
+            // 建流阶段没有行数可算百分比, 用不确定态; 开始写行了再切回真实进度
+            if self.preparing.is_some() {
+                left = left.child(Progress::new("export-prep").loading(true).value(0.));
+            } else {
+                left = left.child(Progress::new("export").value(self.percent()));
+            }
         }
 
         if let Some(error) = &self.error {

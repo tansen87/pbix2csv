@@ -392,15 +392,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 tbl,
                 &opts,
                 &mut counter,
-                |rows, seg, _segs| {
-                    if last_print.elapsed().as_millis() >= 1000 {
-                        let secs = started.elapsed().as_secs_f64().max(0.001);
-                        eprintln!(
-                            "  {rows:>12} 行  段 {seg}   {:>8.0} 行/秒   {:>7.1} MB",
-                            rows as f64 / secs,
-                            bytes_handle.get() as f64 / 1024.0 / 1024.0
-                        );
-                        last_print = Instant::now();
+                |event| {
+                    match event {
+                        pbix2csv_core::export::ExportProgress::Preparing {
+                            column,
+                            columns,
+                            name,
+                        } => {
+                            eprintln!("  准备第 {column}/{columns} 列 {name}（读字典）");
+                        }
+                        pbix2csv_core::export::ExportProgress::Writing { rows, segment, .. } => {
+                            if last_print.elapsed().as_millis() >= 1000 {
+                                let secs = started.elapsed().as_secs_f64().max(0.001);
+                                eprintln!(
+                                    "  {rows:>12} 行  段 {segment}   {:>8.0} 行/秒   {:>7.1} MB",
+                                    rows as f64 / secs,
+                                    bytes_handle.get() as f64 / 1024.0 / 1024.0
+                                );
+                                last_print = Instant::now();
+                            }
+                        }
                     }
                 },
             )?;

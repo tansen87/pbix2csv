@@ -33,6 +33,26 @@ pub struct ExportOptions {
     pub csv: CsvOptions,
 }
 
+/// 导出过程中的一次进度回调。
+///
+/// 分两段: 先**建流**(每列读字典、解析 idfmeta, 大表上这一步能占十几秒到几十秒),
+/// 再**写行**。之前只报写行, 建流那段时间界面上什么都不会变, 看起来像卡死。
+#[derive(Debug, Clone)]
+pub enum ExportProgress {
+    /// 正在准备第 `column` 列(共 `columns` 列)
+    Preparing {
+        column: usize,
+        columns: usize,
+        name: String,
+    },
+    /// 已写 `rows` 行, 完成 `segment` / `segments` 段
+    Writing {
+        rows: u64,
+        segment: usize,
+        segments: usize,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct ExportStats {
     pub rows: u64,
@@ -165,14 +185,14 @@ impl<'a> ColumnStream<'a> {
 
 /// 把一张表流式写成 CSV。
 ///
-/// `progress(已写行数, 已完成段数, 总段数)` 在每个段边界调用一次。
+/// `progress` 在建流阶段每列调用一次、写行阶段每个段边界调用一次。
 pub fn export_table<W: Write>(
     abf: &Abf,
     data: &[u8],
     table: &TableInfo,
     opts: &ExportOptions,
     out: W,
-    mut progress: impl FnMut(u64, usize, usize),
+    mut progress: impl FnMut(ExportProgress),
 ) -> Result<ExportStats> {
     let build_started = Instant::now();
 
@@ -205,7 +225,7 @@ pub fn export_table<W: Write>(
 
     // 2) 建流（读字典可能很慢, 所以逐列检查取消, 别让用户等到全部解完）
     let mut streams: Vec<ColumnStream> = Vec::with_capacity(wanted.len());
-    for col in &wanted {
+    for (ix, col) in wanted.iter().enumerate() {
         if let Some(flag) = &opts.cancel {
             if flag.load(Ordering::Relaxed) {
                 return Ok(ExportStats {
@@ -217,6 +237,11 @@ pub fn export_table<W: Write>(
                 });
             }
         }
+        progress(ExportProgress::Preparing {
+            column: ix + 1,
+            columns: wanted.len(),
+            name: col.name.clone(),
+        });
         streams.push(ColumnStream::build(abf, data, col)?);
     }
 
@@ -284,7 +309,11 @@ pub fn export_table<W: Write>(
             rows += 1;
         }
 
-        progress(rows, s + 1, seg_count);
+        progress(ExportProgress::Writing {
+            rows,
+            segment: s + 1,
+            segments: seg_count,
+        });
     }
 
     sink.flush()?;

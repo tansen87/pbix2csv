@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pbix2csv_core::abf::Abf;
 use pbix2csv_core::csv::CsvOptions;
-use pbix2csv_core::export::{export_table, ExportOptions};
+use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
 use pbix2csv_core::metadata::Model;
 use pbix2csv_core::xpress9::{load_abf, AbfData};
 
@@ -55,6 +55,12 @@ pub enum Command {
 
 pub enum Event {
     Opened(Vec<TableView>),
+    /// 建流阶段: 准备第 `column` 列(共 `columns` 列)
+    Preparing {
+        column: usize,
+        columns: usize,
+        name: String,
+    },
     /// 已写出的行数、该表总行数、当前段 / 总段数
     Progress {
         rows: u64,
@@ -222,13 +228,29 @@ fn export(
     let writer = std::io::BufWriter::with_capacity(4 << 20, file);
 
     let started = Instant::now();
-    let mut progress = |rows: u64, segment: usize, segments: usize| {
-        let _ = events.send(Event::Progress {
-            rows,
-            total,
-            segment,
-            segments,
-        });
+    let mut progress = |event: ExportProgress| {
+        let event = match event {
+            ExportProgress::Preparing {
+                column,
+                columns,
+                name,
+            } => Event::Preparing {
+                column,
+                columns,
+                name,
+            },
+            ExportProgress::Writing {
+                rows,
+                segment,
+                segments,
+            } => Event::Progress {
+                rows,
+                total,
+                segment,
+                segments,
+            },
+        };
+        let _ = events.send(event);
     };
 
     let options = ExportOptions {
