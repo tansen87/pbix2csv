@@ -29,3 +29,6 @@ desktop.ini
 # 运行输出
 /testdata/*.out
 /testdata/*.err
+
+# S6 测试样本(2 KB, 需要随仓库走)
+!/testdata/s6_types.csv
