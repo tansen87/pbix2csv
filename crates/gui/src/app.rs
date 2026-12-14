@@ -984,15 +984,15 @@ impl PbixApp {
                     ),
             )
             .child(self.render_table_pane(cx))
-            .child(self.render_left_action(cx))
     }
 
-    /// 左卡片底部那一个通栏按钮: 平时是"导出", 导出中原地变"取消"。
+    /// 右下角那一颗浮动按钮: 平时是"导出", 导出中原地变"取消"。
     ///
-    /// 按钮和它作用的表列表在同一个容器里, 比原来挂在右侧卡片底边那一小条更像一件事;
-    /// 进度不在这里显示, 交给底部居中的提示条。
-    fn render_left_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 两张卡片都不再有工具条, 内容一律到底; 按钮浮在列清单之上, 所以列表要留出
+    /// 底部避让空间(`COLUMN_LIST_BOTTOM_PAD`), 否则最后几行会被它压住。
+    fn render_export_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let exporting = self.stage == Stage::Exporting;
+        let radius = px(999.);
 
         let included = self.included_count();
         let all_have_columns = self
@@ -1006,7 +1006,7 @@ impl PbixApp {
         let button = if exporting {
             Button::new("cancel")
                 .outline()
-                .w_full()
+                .rounded(radius)
                 .label(if self.cancel_requested {
                     "取消中…"
                 } else {
@@ -1017,7 +1017,7 @@ impl PbixApp {
         } else {
             Button::new("export")
                 .primary()
-                .w_full()
+                .rounded(radius)
                 .label(match included {
                     0 => "导出".to_string(),
                     1 => "导出 CSV".to_string(),
@@ -1027,7 +1027,21 @@ impl PbixApp {
                 .on_click(cx.listener(|view, _, _, cx| view.export_included(cx)))
         };
 
-        div().px_3().pt_1().pb_3().child(button)
+        div()
+            .absolute()
+            .right(px(16.))
+            .bottom(px(16.))
+            .rounded(radius)
+            // 浮在列表上, 给一层和提示条同款的阴影
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.12))
+                    .blur_radius(px(8.))
+                    .spread_radius(px(-3.)),
+                BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
+                    .blur_radius(px(3.))
+                    .spread_radius(px(-3.)),
+            ])
+            .child(button)
     }
 
     /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条。
@@ -1057,6 +1071,13 @@ impl PbixApp {
                 .child(self.render_column_pane(cx))
                 .into_any_element()
         };
+
+        let mut content = div().relative().flex().flex_col().flex_1().min_h_0().child(body);
+
+        // 浮按钮只在一张表真正打开之后出现; 空状态上放一颗禁用按钮只是噪音
+        if self.file.is_some() {
+            content = content.child(self.render_export_action(cx));
+        }
 
         div()
             .flex()
@@ -1097,7 +1118,7 @@ impl PbixApp {
                     .child(self.render_export_settings(cx))
                     .child(self.render_window_buttons(maximized, cx)),
             )
-            .child(body)
+            .child(content)
     }
 
     /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
@@ -1624,6 +1645,9 @@ impl PbixApp {
                     .child("选中一张表后在这里挑列"),
             );
         }
+
+        // 右下角那颗浮按钮会压住列表尾部, 留出避让高度, 最后一行才能滚到它上面
+        rows = rows.child(div().h(px(56.)));
 
         div()
             .flex()
