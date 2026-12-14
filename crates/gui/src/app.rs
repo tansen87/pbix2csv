@@ -1325,6 +1325,8 @@ impl PbixApp {
 
     fn render_table_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        // 滚动条的槽要和卡片同色, 只留那根滑块, 不要一条灰带
+        let surface = cx.theme().secondary;
 
         let mut list = div().flex().flex_col().gap_1();
         if self.tables.is_empty() {
@@ -1483,7 +1485,13 @@ impl PbixApp {
                     .child(
                         Scrollbar::vertical(&self.table_scroll)
                             .id("table-scrollbar")
-                            .mode(ScrollbarMode::Always),
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|track| track.bg(surface).border_color(surface))
+                                    .track_hover(|track| track.bg(surface).border_color(surface))
+                                    .track_active(|track| track.bg(surface).border_color(surface))
+                            }),
                     ),
             )
     }
@@ -1491,6 +1499,8 @@ impl PbixApp {
     fn render_column_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let radius = cx.theme().radius;
+        // 同上: 槽用卡片色, 视觉上只有滑块
+        let surface = cx.theme().secondary;
 
         let table_ix = self.selected;
         let visible = table_ix.map(|ix| self.visible_columns(ix)).unwrap_or_default();
@@ -1643,7 +1653,13 @@ impl PbixApp {
                     .child(
                         Scrollbar::vertical(&self.column_scroll)
                             .id("column-scrollbar")
-                            .mode(ScrollbarMode::Always),
+                            .mode(ScrollbarMode::Always)
+                            .styles(|styles| {
+                                styles
+                                    .track(|track| track.bg(surface).border_color(surface))
+                                    .track_hover(|track| track.bg(surface).border_color(surface))
+                                    .track_active(|track| track.bg(surface).border_color(surface))
+                            }),
                     ),
             )
     }
