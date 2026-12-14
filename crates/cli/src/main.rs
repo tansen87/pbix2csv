@@ -334,7 +334,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 col.meta_files.len()
             );
 
-            let values = pbix2csv_core::column::decode_value_column(&abf, data.as_slice(), col)?;
+            let values = pbix2csv_core::column::decode_column_text(&abf, data.as_slice(), col)?;
             println!("行数      {}（期望 {}）", values.len(), tbl.rows);
 
             if debug {
@@ -348,7 +348,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "  [{i:>4}] {}",
                     match v {
-                        Some(x) => format!("{x}"),
+                        Some(x) => format!("{x:?}"),
                         None => "(null)".to_string(),
                     }
                 );
@@ -358,9 +358,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 let mut s = String::with_capacity(values.len() * 8);
                 for v in &values {
                     match v {
-                        Some(x) => s.push_str(&format!("{x}\n")),
-                        None => s.push('\n'),
+                        Some(x) => s.push_str(x),
+                        None => {}
                     }
+                    s.push('\n');
                 }
                 std::fs::write(&out, s)?;
                 println!("已写出    {}（{} 行）", out.display(), values.len());

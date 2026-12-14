@@ -555,11 +555,19 @@ name = "pbix2csv-core"
 version = "0.1.0"
 dependencies = [
  "memmap2",
+ "pbix2csv-xmhuffman",
  "pbix2csv-xpress9",
  "quick-xml",
  "rusqlite",
  "thiserror",
  "zip",
+]
+
+[[package]]
+name = "pbix2csv-xmhuffman"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

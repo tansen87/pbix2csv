@@ -5,6 +5,7 @@
 pub mod abf;
 pub mod column;
 pub mod container;
+pub mod dictionary;
 pub mod error;
 pub mod metadata;
 pub mod probe;

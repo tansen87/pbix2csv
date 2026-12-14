@@ -13,3 +13,4 @@ quick-xml.workspace = true
 rusqlite.workspace = true
 memmap2.workspace = true
 pbix2csv-xpress9 = { workspace = true }
+pbix2csv-xmhuffman = { workspace = true }

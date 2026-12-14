@@ -34,6 +34,7 @@
 //! `id == 2` 是 NULL 哨兵。
 
 use crate::abf::Abf;
+use crate::dictionary::parse_string_dictionary;
 use crate::metadata::ColumnInfo;
 use crate::{Error, Result};
 
@@ -290,6 +291,87 @@ fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
 // 值编码列
 // ---------------------------------------------------------------------------
 
+/// 解一列的所有数据 ID（多个分区按存储序拼接）。
+fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64>> {
+    if col.data_files.is_empty() || col.meta_files.is_empty() {
+        return Err(Error::Format(format!("列 {} 没有 .idf/.idfmeta", col.name)));
+    }
+
+    let mut ids = Vec::new();
+    for (idf_name, meta_name) in col.data_files.iter().zip(col.meta_files.iter()) {
+        let idf_entry = abf
+            .find(idf_name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {idf_name}")))?;
+        let meta_entry = abf
+            .find(meta_name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {meta_name}")))?;
+
+        let segments = parse_idf(abf.read(data, idf_entry)?)?;
+        let metas = parse_idfmeta(abf.read(data, meta_entry)?)?;
+
+        if segments.len() != metas.len() {
+            return Err(Error::Format(format!(
+                "{} 与 {} 段数不一致：{} vs {}",
+                idf_name,
+                meta_name,
+                segments.len(),
+                metas.len()
+            )));
+        }
+
+        for (seg, meta) in segments.iter().zip(metas.iter()) {
+            ids.extend(decode_segment_ids(seg, meta));
+        }
+    }
+
+    Ok(ids)
+}
+
+/// 解一列，统一输出为文本（CSV 的最终形态）。
+///
+/// 有字典的列走字符串字典；否则走值编码 `(id + BaseId) / Magnitude`。
+pub fn decode_column_text(
+    abf: &Abf,
+    data: &[u8],
+    col: &ColumnInfo,
+) -> Result<Vec<Option<String>>> {
+    if let Some(dict_name) = col.dictionary.as_deref() {
+        let entry = abf
+            .find(dict_name)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {dict_name}")))?;
+        let dict = parse_string_dictionary(abf.read(data, entry)?)?;
+
+        let ids = decode_column_ids(abf, data, col)?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            // 字典缺失的 ID（含 NULL 哨兵 2）都落成空值
+            out.push(dict.get(id).map(|s| s.to_string()));
+        }
+        return Ok(out);
+    }
+
+    let ids = decode_column_ids(abf, data, col)?;
+    Ok(ids
+        .into_iter()
+        .map(|id| value_of(id, col.base_id, col.magnitude).map(format_number))
+        .collect())
+}
+
+/// 数值转文本：最短往返，不补尾零，不用千分位。
+fn format_number(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
 /// 解一列值编码（无字典）的数值，返回文本前的 f64 值；NULL 为 None。
 pub fn decode_value_column(
     abf: &Abf,
@@ -306,45 +388,11 @@ pub fn decode_value_column(
         return Err(Error::Format(format!("列 {} 没有 .idf/.idfmeta", col.name)));
     }
 
-    let mut out = Vec::new();
-
-    for (idf_name, meta_name) in col.data_files.iter().zip(col.meta_files.iter()) {
-        let idf_entry = abf
-            .find(idf_name)
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {idf_name}")))?;
-        let meta_entry = abf
-            .find(meta_name)
-            .into_iter()
-            .next()
-            .ok_or_else(|| Error::Format(format!("ABF 里找不到 {meta_name}")))?;
-
-        let idf_bytes = abf.read(data, idf_entry)?;
-        let meta_bytes = abf.read(data, meta_entry)?;
-
-        let segments = parse_idf(idf_bytes)?;
-        let metas = parse_idfmeta(meta_bytes)?;
-
-        if segments.len() != metas.len() {
-            return Err(Error::Format(format!(
-                "{} 与 {} 段数不一致：{} vs {}",
-                idf_name,
-                meta_name,
-                segments.len(),
-                metas.len()
-            )));
-        }
-
-        for (seg, meta) in segments.iter().zip(metas.iter()) {
-            let ids = decode_segment_ids(seg, meta);
-            for id in ids {
-                out.push(value_of(id, col.base_id, col.magnitude));
-            }
-        }
-    }
-
-    Ok(out)
+    let ids = decode_column_ids(abf, data, col)?;
+    Ok(ids
+        .into_iter()
+        .map(|id| value_of(id, col.base_id, col.magnitude))
+        .collect())
 }
 
 fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {

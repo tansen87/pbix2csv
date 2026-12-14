@@ -300,7 +300,7 @@ pbix2csv export model.pbix -o out/
 | **S2 ABF** | 虚拟目录 + BackupLog 对齐 + 文件清单 | 1–2 天 | ✅ 已完成: `pbix2csv abf` |
 | **S3 元数据** | 表/列/分区/存储映射(sqlitedb) | 2 天 | ✅ 已完成: `pbix2csv list` |
 | **S4 数值列** | `.idfmeta` + `.idf`(Hybrid RLE + 位打包)，值编码 `(id + BaseId) / Magnitude` | 3 天 | ✅ 已完成：`pbix2csv col`，与源 CSV 对拍一致 |
-| **S5 字符串列** | 字典(Huffman)+ `.hidx` | 2–3 天 | 中文/emoji/超长文本逐值相等 |
+| **S5 字符串列** | 字典(Huffman)+ `.hidx` | 2–3 天 | ✅ 已完成：`pbix2csv col`，12 列全部与源 CSV 一致 |
 | **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | 抽样与 Desktop 字面一致 |
 | **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | 脏字段样本 100% 不错行 |
 | **S8 工程化** | 多表、并发、进度、manifest、错误信息 | 2–3 天 | 一个目录里 20 个 pbix 批量跑完不中断 |
@@ -531,6 +531,39 @@ StorageFolder (ID, Path)      -- 形如 "GL TEST (12).tbl\27.prt"
 
 - 按 `u8`=1 字节读 `.idfmeta` 会立刻错位, 报"标记不匹配 `\<1:CS\\0`"；改成 8 字节后所有字段(records=100、min=max=3/31,350,442)才对上.
 - 前 68 行解出全 0 不是 bug：VertiPaq 为压缩把相同值排在一起, 存储序就是 `0` 在前. 所以**对拍只能比多重集, 不能比逐行顺序**.
+
+### 11.6 S5 实测：字符串字典与 Huffman
+
+走的是 FFI：`vendor/xmhuffman`(`xmhuffman_kernel.h` + `xmhuffman_kernel.c`, 共约 10 KB, MIT), 只做三件事——展开 128 字节半字节码长表、建规范 Huffman 表、按位偏移解字符串.
+
+`.dictionary`(字符串字典)的层：
+
+```
+s32 type(=2) + 6×s32 hash
+i64 store_string_count, s8 compressed, i64 longest, i64 page_count
+page_count × Page { u64 mask, u8 nulls, u64 start, u64 count, u8 compressed,
+                    "\\xDD\\xCC\\xBB\\xAA",
+                    [compressed] u32 total_bits, u32 charset_id, u64 len,
+                                 [u8 charset_used], u32 decode_bits,
+                                 u8 encode_array[128], u64 buf_size, bytes,
+                    [uncompressed] u64×3 + UTF-16LE 字符 + padding,
+                    "\\xCD\\xAB\\xCD\\xAB" }
+u64 handle_count, u32 elem_size(=8), handle_count × (u32 bit_offset, u32 page_id)
+```
+
+三种字符集模式(按 `charset_id` 区分)：
+
+| `charset_id` | `charset_used` | 每个符号 | 解码 |
+|---|---|---|---|
+| `0x000ABA92`(general) | — | 1 字节 | 字节序列按 **UTF-16LE** 解释 |
+| `0x000ABA91`(charset-based) | 0 | 1 字节 | 按 **latin-1** |
+| `0x000ABA91`(charset-based) | ≠0 | 2 字节 `[sym, charset_used]` | 已经是 UTF-16LE 就绪 |
+
+数据 ID 从 **3** 开始(2 是 NULL 哨兵), 页按顺序解码、页内按 handle 的位偏移切分.
+
+验证结果：小样本 `GL_TEST` 的 **12 列全部与源 CSV 多重集一致**(10 个字符串列 + 2 个 Double 列), 含 `description` 里的 `/`、10 位账号、中文没有乱码.
+
+一个尚未解决的工程问题：当前 `decode_column_text` 会把整列物化成 `Vec<Option<String>>`, 对 1.52 亿行的 `G10` 会吃十几 GB 内存. 流式分段输出是 **S7** 的活, 现阶段不拿大样本跑列解码.
 
 ---
 
