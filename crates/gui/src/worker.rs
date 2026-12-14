@@ -49,6 +49,7 @@ pub enum Command {
         columns: Vec<String>,
         out: PathBuf,
         cancel: Arc<AtomicBool>,
+        csv: CsvOptions,
     },
 }
 
@@ -155,6 +156,7 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
                 columns,
                 out,
                 cancel,
+                csv,
             } => {
                 let Some(state) = loaded.as_ref() else {
                     let _ = events.send(Event::Failed {
@@ -164,7 +166,7 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
                     continue;
                 };
 
-                match export(state, &table, columns, &out, cancel, &events) {
+                match export(state, &table, columns, &out, cancel, csv, &events) {
                     Ok(summary) => {
                         let _ = events.send(Event::Exported(summary));
                     }
@@ -202,6 +204,7 @@ fn export(
     columns: Vec<String>,
     out: &PathBuf,
     cancel: Arc<AtomicBool>,
+    csv: CsvOptions,
     events: &Sender<Event>,
 ) -> Result<ExportSummary, String> {
     let abf = Abf::parse(state.data.as_slice()).map_err(|e| e.to_string())?;
@@ -233,7 +236,7 @@ fn export(
         limit: None,
         include_hidden: false,
         cancel: Some(cancel),
-        csv: CsvOptions::default(),
+        csv,
     };
 
     let stats = export_table(

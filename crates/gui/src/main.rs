@@ -1,7 +1,10 @@
 //! pbix2csv 桌面端。
 //!
 //! `gpui_kit::init` 必须先于开窗; 窗口由 `open_window` 包一层 `Root`,
-//! 这样对话框、通知、tooltip 才有地方挂。
+//! 这样对话框、通知、tooltip 才有地方挂.
+//!
+//! 标题栏是自绘的(`appears_transparent = true` 让 Windows 不再画非客户区),
+//! 所以最小化/最大化/关闭由 `app.rs` 里的三个 `WindowControlArea` 负责.
 
 mod app;
 mod worker;
@@ -21,11 +24,9 @@ fn main() {
                     size: size(px(1000.), px(680.)),
                 })),
                 window_min_size: Some(size(px(760.), px(460.))),
-                // 系统标题栏: 最小化 / 最大化 / 关闭都交给 Windows 自己画
-                window_decorations: Some(WindowDecorations::Server),
                 titlebar: Some(TitlebarOptions {
                     title: Some("pbix2csv".into()),
-                    appears_transparent: false,
+                    appears_transparent: true,
                     traffic_light_position: None,
                 }),
                 ..Default::default()

@@ -418,6 +418,37 @@ crates/gui/src/
 
 **界面结构**改成主从两栏: 左侧表列表(固定 256 宽), 右侧列清单(占剩余宽度, 表头一行放筛选与批量操作), 顶部工具栏只有标题、路径和一个"选择…", 底部状态栏 + `取消` / `导出 CSV…`. 空状态没有边框盒子, 只有一句说明、一句"只解析本地文件，不上传"和一个主按钮; 整个窗口都是放置区.
 
+### 10.7 S9.2 补的三件事
+
+**导出选项进了界面**, 放在工具栏右侧, 都是就地切换的按钮, 不必开对话框:
+
+| 控件 | 值 | 落到哪 |
+|---|---|---|
+| 引号 | `全部` / `仅必要` | `CsvOptions.quote_all` |
+| 换行 | `CRLF` / `LF` | `CsvOptions.crlf` |
+| 空值 | 文本框(默认空) | `CsvOptions.null_text` |
+
+三项都写进 `settings.json`, 下次开窗沿用. 实测(最小引号 + LF + `NULL`): 表头 `id,bigint,dbl,…` 无引号, 只有含逗号的 `"北京,上海,广州"` 带引号; 行尾是纯 LF; 空值输出 `NULL`.
+
+**标题栏改成自绘**. `TitlebarOptions.appears_transparent = true` 让 Windows 不再画非客户区(平台层里 `hide_title_bar` 直接读这个字段), 于是顶部合成一行 36px:
+
+```
+pbix2csv │ (拖拽区, 路径居中) │ −  □  ×
+```
+
+- 拖拽区是 `div().window_control_area(WindowControlArea::Drag)`, 中间留空也能拖, 双击最大化由系统处理;
+- 三个按钮各挂 `WindowControlArea::{Min, Max, Close}`, 宽 48, hover 用 `theme.muted`;
+- `on_click` 另接了 `minimize_window()` / `zoom_window()` / `remove_window()`, 只作为非 Windows 平台的兜底——Windows 上点击在命中测试阶段就被系统接走, 不会再触发 `on_click`;
+- 最大化图标按 `window.is_maximized()` 在 `Maximize` / `Minimize` 之间切换.
+
+**滚动条**. gpui 原生的 `overflow_y_scroll()` 只在滚动时闪一下, 列表静置时看不出还能滚. 改成 `track_scroll(&handle)` + 同容器里放 `Scrollbar::vertical(&handle).mode(ScrollbarMode::Always)`, 表列表与列清单各一份, 常驻显示.
+
+**这一步又踩到的点**:
+
+- `w_28` 这类宽度档不存在(只有 24 / 32), 直接编译期报 "no method named `w_28`".
+- `Scrollbar` 必须和滚动容器放在同一个 `relative()` 父节点里, 它按 handle 上报的视口 bounds 自己定位; 挂到外层就不跟随.
+- 自绘标题栏之后窗口没有系统描边, 最大化时内容贴屏幕边缘, 这是预期行为(Peek 同样处理), 不需要额外补 padding.
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)

@@ -2,6 +2,10 @@
 //!
 //! 一个窗口做一件事: 选 pbix → 选表与列 → 导出。所有耗时操作都交给 `worker` 线程,
 //! 这里只维护阶段状态和要显示的内容。
+//!
+//! 标题栏是自己画的(36px): 系统标题栏用 `appears_transparent` 关掉,
+//! 左边字标、中间是拖拽区、右边三个窗口按钮各挂一个 `WindowControlArea`,
+//! 最小化/最大化/关闭在 Windows 上由系统的命中测试负责, `on_click` 只是其他平台的兜底。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +15,13 @@ use std::time::Duration;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::theme::ActiveTheme as _;
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
+use pbix2csv_core::csv::CsvOptions;
 use serde::{Deserialize, Serialize};
 
 use crate::worker::{Command, Event, ExportSummary, TableView, Worker};
@@ -31,11 +38,35 @@ enum Stage {
     Done,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 跨会话记住的东西。路径存不了时静默跳过, 不让它影响主流程。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
     last_dir: Option<PathBuf>,
     include_hidden: bool,
+    /// 每个字段都加引号(true) / 只在必要时加(false)
+    #[serde(default = "default_true")]
+    quote_all: bool,
+    /// 行尾用 CRLF(true) / LF(false)
+    #[serde(default = "default_true")]
+    crlf: bool,
+    #[serde(default)]
+    null_text: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            last_dir: None,
+            include_hidden: false,
+            quote_all: true,
+            crlf: true,
+            null_text: String::new(),
+        }
+    }
 }
 
 impl Settings {
@@ -87,17 +118,28 @@ pub struct PbixApp {
     cancel: Arc<AtomicBool>,
     cancel_requested: bool,
     polling: bool,
+    null_input: Entity<InputState>,
+    table_scroll: ScrollHandle,
+    column_scroll: ScrollHandle,
     _window_closed: Subscription,
 }
 
 impl PbixApp {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // 关掉最后一个窗口就退出进程, 否则窗口没了进程还挂在任务栏里
         let window_closed = cx.on_window_closed(|cx, _| cx.quit());
 
+        let settings = Settings::load();
+        let null_text = settings.null_text.clone();
+        let null_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("空")
+                .default_value(null_text)
+        });
+
         Self {
             worker: Arc::new(Worker::spawn()),
-            settings: Settings::load(),
+            settings,
             file: None,
             tables: Vec::new(),
             selected: None,
@@ -113,6 +155,9 @@ impl PbixApp {
             cancel: Arc::new(AtomicBool::new(false)),
             cancel_requested: false,
             polling: false,
+            null_input,
+            table_scroll: ScrollHandle::new(),
+            column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
         }
     }
@@ -202,6 +247,18 @@ impl PbixApp {
                 }
             }
         }
+        cx.notify();
+    }
+
+    fn toggle_quote(&mut self, cx: &mut Context<Self>) {
+        self.settings.quote_all = !self.settings.quote_all;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn toggle_eol(&mut self, cx: &mut Context<Self>) {
+        self.settings.crlf = !self.settings.crlf;
+        self.settings.save();
         cx.notify();
     }
 
@@ -298,8 +355,16 @@ impl PbixApp {
 
         if let Some(dir) = out.parent() {
             self.settings.last_dir = Some(dir.to_path_buf());
-            self.settings.save();
         }
+        self.settings.null_text = self.null_input.read(cx).value().to_string();
+        self.settings.save();
+
+        let csv = CsvOptions {
+            quote_all: self.settings.quote_all,
+            crlf: self.settings.crlf,
+            null_text: self.settings.null_text.clone(),
+            ..Default::default()
+        };
 
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancel_requested = false;
@@ -317,6 +382,7 @@ impl PbixApp {
             columns,
             out,
             cancel: self.cancel.clone(),
+            csv,
         });
         self.start_polling(cx);
         cx.notify();
@@ -482,12 +548,17 @@ struct ColumnRow {
 }
 
 impl Render for PbixApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let background = cx.theme().background;
         let foreground = cx.theme().foreground;
 
         let body = if self.file.is_none() {
-            div().flex().flex_1().min_h_0().child(self.render_empty_state(cx)).into_any_element()
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_empty_state(cx))
+                .into_any_element()
         } else {
             div()
                 .flex()
@@ -511,6 +582,7 @@ impl Render for PbixApp {
                     view.load(path.clone(), cx);
                 }
             }))
+            .child(self.render_title_bar(window.is_maximized(), cx))
             .child(self.render_toolbar(cx))
             .child(body)
             .child(self.render_footer(cx))
@@ -518,7 +590,7 @@ impl Render for PbixApp {
 }
 
 impl PbixApp {
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
@@ -527,37 +599,150 @@ impl PbixApp {
             None => "未选择文件".into(),
         };
 
-        let mut bar = div()
+        div()
             .flex()
             .items_center()
-            .gap_4()
-            .px_6()
-            .h_12()
+            .h_9()
             .border_b_1()
             .border_color(border)
-            .child(div().text_base().child("pbix2csv"))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .px_4()
+                    .text_sm()
+                    .child("pbix2csv"),
+            )
+            .child(
+                div()
+                    .id("title-drag")
+                    .flex()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(path_text),
-            );
+                    .items_center()
+                    .justify_center()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(path_text),
+                    ),
+            )
+            .child(self.render_window_buttons(maximized, cx))
+    }
 
-        if self.file.is_some() {
-            bar = bar.child(
+    fn render_window_buttons(
+        &self,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().muted;
+
+        let button = |id: &'static str,
+                      icon: IconName,
+                      area: WindowControlArea,
+                      cx: &mut Context<Self>| {
+            let mut el = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w_12()
+                .h_full()
+                .text_color(muted)
+                .window_control_area(area)
+                .hover(move |style| style.bg(hover))
+                .child(Icon::new(icon).xsmall());
+
+            el = match area {
+                WindowControlArea::Min => {
+                    el.on_click(cx.listener(|_, _, window, _| window.minimize_window()))
+                }
+                WindowControlArea::Max => {
+                    el.on_click(cx.listener(|_, _, window, _| window.zoom_window()))
+                }
+                WindowControlArea::Close => el.on_click(cx.listener(|_, _, window, _| {
+                    window.remove_window();
+                })),
+                WindowControlArea::Drag => el,
+            };
+            el
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .h_full()
+            .child(button("win-min", IconName::Minus, WindowControlArea::Min, cx))
+            .child(button(
+                "win-max",
+                if maximized {
+                    IconName::Minimize
+                } else {
+                    IconName::Maximize
+                },
+                WindowControlArea::Max,
+                cx,
+            ))
+            .child(button("win-close", IconName::Close, WindowControlArea::Close, cx))
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+
+        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
+
+        let label = |text: &'static str, muted: Hsla| {
+            div().text_xs().text_color(muted).child(text)
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_6()
+            .h_11()
+            .border_b_1()
+            .border_color(border)
+            .child(
                 Button::new("choose-file")
                     .outline()
                     .small()
                     .label("选择…")
-                    .disabled(self.stage == Stage::Loading || self.stage == Stage::Exporting)
+                    .disabled(busy)
                     .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
-            );
-        }
-
-        bar
+            )
+            .child(div().flex_1())
+            .child(label("引号", muted))
+            .child(
+                Button::new("quote-mode")
+                    .ghost()
+                    .xsmall()
+                    .label(if self.settings.quote_all { "全部" } else { "仅必要" })
+                    .tooltip(if self.settings.quote_all {
+                        "每个字段都加引号"
+                    } else {
+                        "只给含分隔符或换行的字段加引号"
+                    })
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_quote(cx))),
+            )
+            .child(label("换行", muted))
+            .child(
+                Button::new("eol-mode")
+                    .ghost()
+                    .xsmall()
+                    .label(if self.settings.crlf { "CRLF" } else { "LF" })
+                    .tooltip("行尾符")
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_eol(cx))),
+            )
+            .child(label("空值", muted))
+            .child(div().w_32().child(Input::new(&self.null_input).small()))
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -571,16 +756,9 @@ impl PbixApp {
             .items_center()
             .justify_center()
             .gap_3()
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.bg(muted.opacity(0.06))
-            })
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(muted.opacity(0.06)))
             .child(div().text_base().child("拖入 .pbix 文件"))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(muted)
-                    .child("只解析本地文件，不上传"),
-            )
+            .child(div().text_sm().text_color(muted).child("只解析本地文件，不上传"))
             .child(
                 div().pt_2().child(
                     Button::new("choose-file-empty")
@@ -654,15 +832,29 @@ impl PbixApp {
             )
             .child(
                 div()
-                    .id("table-list")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .pb_2()
-                    .child(list),
+                    .child(
+                        div()
+                            .id("table-list")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.table_scroll)
+                            .px_2()
+                            .pb_2()
+                            .child(list),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.table_scroll)
+                            .id("table-scrollbar")
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
     }
 
@@ -787,13 +979,27 @@ impl PbixApp {
             .child(header)
             .child(
                 div()
-                    .id("column-list")
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(rows),
+                    .child(
+                        div()
+                            .id("column-list")
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.column_scroll)
+                            .child(rows),
+                    )
+                    .child(
+                        Scrollbar::vertical(&self.column_scroll)
+                            .id("column-scrollbar")
+                            .mode(ScrollbarMode::Always),
+                    ),
             )
     }
 
