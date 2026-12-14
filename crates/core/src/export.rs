@@ -9,9 +9,12 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use crate::abf::Abf;
-use crate::column::{decode_segment_ids, next_idf_segment, parse_idfmeta, value_text, XM_DATA_ID_NULL};
+use crate::column::{
+    decode_segment_ids, next_idf_segment, parse_idfmeta, value_of, XM_DATA_ID_NULL,
+};
 use crate::csv::{CsvOptions, CsvSink};
-use crate::dictionary::{parse_string_dictionary, StringDictionary};
+use crate::dictionary::{Dictionary, Value};
+use crate::format::render_value;
 use crate::metadata::{ColumnInfo, TableInfo};
 use crate::{Error, Result};
 
@@ -46,7 +49,7 @@ struct PartCursor<'a> {
 
 struct ColumnStream<'a> {
     col: &'a ColumnInfo,
-    dict: Option<StringDictionary>,
+    dict: Option<Dictionary>,
     parts: Vec<PartCursor<'a>>,
     cur_part: usize,
 }
@@ -60,7 +63,7 @@ impl<'a> ColumnStream<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| Error::Format(format!("ABF 里找不到字典 {name}")))?;
-                Some(parse_string_dictionary(abf.read(data, entry)?)?)
+                Some(Dictionary::parse(abf.read(data, entry)?)?)
             }
             None => None,
         };
@@ -132,7 +135,7 @@ impl<'a> ColumnStream<'a> {
             match &self.dict {
                 Some(dict) => {
                     for id in ids {
-                        out.push(dict.get(id).map(|s| s.to_string()));
+                        out.push(dict.lookup(id).map(|v| render_value(self.col.ty, v)));
                     }
                 }
                 None => {
@@ -140,7 +143,10 @@ impl<'a> ColumnStream<'a> {
                         if id == XM_DATA_ID_NULL {
                             out.push(None);
                         } else {
-                            out.push(value_text(id, self.col.base_id, self.col.magnitude));
+                            out.push(
+                                value_of(id, self.col.base_id, self.col.magnitude)
+                                    .map(|raw| render_value(self.col.ty, Value::Real(raw))),
+                            );
                         }
                     }
                 }

@@ -34,7 +34,8 @@
 //! `id == 2` 是 NULL 哨兵。
 
 use crate::abf::Abf;
-use crate::dictionary::parse_string_dictionary;
+use crate::dictionary::{Dictionary, Value};
+use crate::format::render_value;
 use crate::metadata::ColumnInfo;
 use crate::{Error, Result};
 
@@ -374,7 +375,8 @@ fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64
 
 /// 解一列，统一输出为文本（CSV 的最终形态）。
 ///
-/// 有字典的列走字符串字典；否则走值编码 `(id + BaseId) / Magnitude`。
+/// 有字典的列按字典取值（字符串字典 / 数值字典），否则走值编码
+/// `(id + BaseId) / Magnitude`。最终按列类型渲染（S6）。
 pub fn decode_column_text(
     abf: &Abf,
     data: &[u8],
@@ -386,13 +388,13 @@ pub fn decode_column_text(
             .into_iter()
             .next()
             .ok_or_else(|| Error::Format(format!("ABF 里找不到 {dict_name}")))?;
-        let dict = parse_string_dictionary(abf.read(data, entry)?)?;
+        let dict = Dictionary::parse(abf.read(data, entry)?)?;
 
         let ids = decode_column_ids(abf, data, col)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             // 字典缺失的 ID（含 NULL 哨兵 2）都落成空值
-            out.push(dict.get(id).map(|s| s.to_string()));
+            out.push(dict.lookup(id).map(|v| render_value(col.ty, v)));
         }
         return Ok(out);
     }
@@ -400,7 +402,10 @@ pub fn decode_column_text(
     let ids = decode_column_ids(abf, data, col)?;
     Ok(ids
         .into_iter()
-        .map(|id| value_of(id, col.base_id, col.magnitude).map(format_number))
+        .map(|id| {
+            value_of(id, col.base_id, col.magnitude)
+                .map(|raw| render_value(col.ty, Value::Real(raw)))
+        })
         .collect())
 }
 
@@ -436,7 +441,8 @@ pub fn decode_value_column(
         .collect())
 }
 
-fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {
+/// 值编码列：数据 ID → 原始数值（已按 `Magnitude` 缩放）；NULL 为 None。
+pub fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {
     if id == XM_DATA_ID_NULL {
         return None;
     }

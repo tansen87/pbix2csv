@@ -44,6 +44,122 @@ impl StringDictionary {
     }
 }
 
+/// 字典里的一个标量值。
+#[derive(Debug, Clone, Copy)]
+pub enum Value<'a> {
+    Int(i64),
+    Real(f64),
+    Text(&'a str),
+}
+
+/// `.dictionary` 的统一形态。
+///
+/// 不只有字符串列有字典：数值列（Double / Decimal / DateTime）也会走字典，
+/// 此时 `.idf` 里存的是"第几个值"，字典里才是真正的数。
+pub enum Dictionary {
+    Text(StringDictionary),
+    Int(Vec<i64>),
+    Real(Vec<f64>),
+}
+
+impl Dictionary {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let ty = bytes
+            .get(..4)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or_else(|| Error::Format("字典文件太短".into()))?;
+
+        match ty {
+            2 => Ok(Dictionary::Text(parse_string_dictionary(bytes)?)),
+            0 | 1 => parse_numeric_dictionary(bytes, ty),
+            other => Err(Error::Unsupported(format!("未知字典类型 {other}"))),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Dictionary::Text(d) => d.values.len(),
+            Dictionary::Int(v) => v.len(),
+            Dictionary::Real(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// 数据 ID → 值；ID 小于 3（含 NULL 哨兵）或越界都返回 None。
+    pub fn lookup(&self, id: i64) -> Option<Value<'_>> {
+        if id < XM_FIRST_DATA_ID {
+            return None;
+        }
+        let i = (id - XM_FIRST_DATA_ID) as usize;
+        match self {
+            Dictionary::Text(d) => d.values.get(i).map(|s| Value::Text(s.as_str())),
+            Dictionary::Int(v) => v.get(i).copied().map(Value::Int),
+            Dictionary::Real(v) => v.get(i).copied().map(Value::Real),
+        }
+    }
+}
+
+/// 数值字典：`s32 type` + 6 个保留字段 + `count` + 两个字段 + `count × 8 字节`。
+///
+/// 实测（`s6_types.pbix`）：
+/// ```text
+/// 0   s32 type          0=long(i64) 1=real(f64)
+/// 4   6 × s32           保留 / 未解
+/// 28  i32 count
+/// 32  i32 (?)
+/// 36  i32 elem_size     恒为 8
+/// 40  count 个值
+/// ```
+/// 23 MB 的日期字典同样满足 `40 + count*8 == 文件长度`。
+fn parse_numeric_dictionary(bytes: &[u8], ty: i32) -> Result<Dictionary> {
+    if bytes.len() < 40 {
+        return Err(Error::Format("数值字典太短".into()));
+    }
+
+    let count = i32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+    let elem = i32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
+
+    if count < 0 {
+        return Err(Error::Format(format!("数值字典条目数为负：{count}")));
+    }
+    if elem != 8 {
+        return Err(Error::Format(format!("数值字典元素宽度异常：{elem}")));
+    }
+
+    let count = count as usize;
+    let end = 40usize
+        .checked_add(count * 8)
+        .ok_or_else(|| Error::Format("数值字典长度溢出".into()))?;
+    if end > bytes.len() {
+        return Err(Error::Format(format!(
+            "数值字典越界：需要 {end} 字节，实际 {} 字节",
+            bytes.len()
+        )));
+    }
+
+    let body = &bytes[40..end];
+    if ty == 0 {
+        let mut v = Vec::with_capacity(count);
+        for chunk in body.chunks_exact(8) {
+            v.push(i64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        Ok(Dictionary::Int(v))
+    } else {
+        let mut v = Vec::with_capacity(count);
+        for chunk in body.chunks_exact(8) {
+            v.push(f64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        Ok(Dictionary::Real(v))
+    }
+}
+
 pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
     let mut cur = Cur::new(bytes);
 

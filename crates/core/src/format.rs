@@ -4,9 +4,10 @@
 //! "100 纳秒刻度"要等真实样本确认，所以两种换算都实现好、各自有测试，
 //! 等拿到带类型的 pbix 再决定接线哪一个。
 
+use crate::dictionary::Value;
+use crate::metadata::AmoType;
+
 const SECS_PER_DAY: i64 = 86_400;
-const TICKS_PER_SEC: i64 = 10_000_000;
-const TICKS_PER_DAY: i64 = SECS_PER_DAY * TICKS_PER_SEC;
 const MS_PER_DAY: i64 = SECS_PER_DAY * 1000;
 /// 1899-12-30 到 1970-01-01 的天数
 const OLE_TO_UNIX_DAYS: i64 = 25_569;
@@ -58,6 +59,63 @@ pub fn ticks_to_text(ticks: i64) -> String {
     render((ticks as i128).div_euclid(10_000).try_into().unwrap_or(0))
 }
 
+/// Decimal 的存储是"放大 10^4 的整数"（`1234.5678` → `12345678`）。
+///
+/// 输出最短精确形态：不补尾零，所以 `12345.6700` 写成 `12345.67`，
+/// 而 `0.0001` 保留四位。
+pub fn decimal_text(raw: i64) -> String {
+    let neg = raw < 0;
+    let abs = raw.unsigned_abs();
+    let int = abs / 10_000;
+    let frac = (abs % 10_000) as u32;
+
+    let mut s = if frac == 0 {
+        int.to_string()
+    } else {
+        let f = format!("{frac:04}");
+        format!("{int}.{}", f.trim_end_matches('0'))
+    };
+    if neg && (int != 0 || frac != 0) {
+        s.insert(0, '-');
+    }
+    s
+}
+
+/// 浮点转文本：最短往返、不用科学计数法、不补尾零。
+pub fn float_text(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 9.0e15 {
+        return format!("{}", v as i64);
+    }
+    format!("{v}")
+}
+
+/// 按列类型把一个标量渲染成 CSV 里的文本。
+///
+/// 这是 S6 的出口：所有类型最终都变成字符串，CSV 里没有类型可言。
+pub fn render_value(ty: AmoType, v: Value<'_>) -> String {
+    match (ty, v) {
+        (AmoType::String, Value::Text(s)) => s.to_string(),
+        (AmoType::Int64, Value::Int(i)) => i.to_string(),
+        (AmoType::Int64, Value::Real(f)) => float_text(f),
+        (AmoType::Double, Value::Real(f)) => float_text(f),
+        (AmoType::Double, Value::Int(i)) => float_text(i as f64),
+        (AmoType::Decimal, Value::Int(i)) => decimal_text(i),
+        (AmoType::Decimal, Value::Real(f)) => decimal_text((f * 10_000.0).round() as i64),
+        (AmoType::DateTime, Value::Real(f)) => ole_days_to_text(f),
+        (AmoType::DateTime, Value::Int(i)) => ticks_to_text(i),
+        (AmoType::Bool, Value::Int(i)) => bool_text(i != 0),
+        (AmoType::Bool, Value::Real(f)) => bool_text(f != 0.0),
+        // 类型和值对不上时宁可直接吐原值，也不要丢数据
+        (_, Value::Text(s)) => s.to_string(),
+        (_, Value::Int(i)) => i.to_string(),
+        (_, Value::Real(f)) => float_text(f),
+    }
+}
+
+fn bool_text(b: bool) -> String {
+    if b { "true".into() } else { "false".into() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,7 +162,6 @@ mod tests {
 
     #[test]
     fn 跨零点不越界() {
-        // 只保留到毫秒: 86399998.6 ms 四舍五入到 23:59:59.999
         let day = 46024.0;
         let near = day + (MS_PER_DAY as f64 - 1.4) / MS_PER_DAY as f64;
         assert_eq!(ole_days_to_text(near), "2026-01-02 23:59:59.999");
@@ -112,5 +169,42 @@ mod tests {
         // 86399999.6 ms 进位成次日 00:00:00，且不能出现 "24:00:00"
         let over = day + (MS_PER_DAY as f64 - 0.4) / MS_PER_DAY as f64;
         assert_eq!(ole_days_to_text(over), "2026-01-03 00:00:00");
+    }
+
+    #[test]
+    fn decimal_按四位还原() {
+        // 值来自 s6_types.pbix 的真实字典
+        assert_eq!(decimal_text(12_345_678), "1234.5678");
+        assert_eq!(decimal_text(-999_999), "-99.9999");
+        assert_eq!(decimal_text(1), "0.0001");
+        assert_eq!(decimal_text(0), "0");
+        assert_eq!(decimal_text(-100), "-0.01");
+        assert_eq!(decimal_text(123_456_700), "12345.67");
+        assert_eq!(decimal_text(999_999_000_0), "999999");
+    }
+
+    #[test]
+    fn 浮点不用科学计数法() {
+        assert_eq!(float_text(0.1), "0.1");
+        assert_eq!(float_text(0.3333333333333333), "0.3333333333333333");
+        assert_eq!(float_text(1e20), "100000000000000000000");
+        assert_eq!(float_text(1e-20), "0.00000000000000000001");
+        assert_eq!(float_text(-1.234e-7), "-0.0000001234");
+        assert_eq!(float_text(2.0), "2");
+    }
+
+    #[test]
+    fn 按类型渲染() {
+        assert_eq!(render_value(AmoType::Bool, Value::Int(1)), "true");
+        assert_eq!(render_value(AmoType::Bool, Value::Int(0)), "false");
+        assert_eq!(render_value(AmoType::Int64, Value::Int(42)), "42");
+        assert_eq!(
+            render_value(AmoType::DateTime, Value::Real(46024.127835648149)),
+            "2026-01-02 03:04:05"
+        );
+        assert_eq!(render_value(AmoType::Decimal, Value::Int(12_345_678)), "1234.5678");
+        assert_eq!(render_value(AmoType::String, Value::Text("a,b")), "a,b");
+        // 类型和值对不上时不要丢数据
+        assert_eq!(render_value(AmoType::Double, Value::Text("x")), "x");
     }
 }
