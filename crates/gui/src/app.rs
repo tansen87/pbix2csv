@@ -652,14 +652,18 @@ impl Render for Stopwatch {
     }
 }
 
+/// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时。
 fn format_uptime(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
-    format!(
-        "{}时{}分{}秒",
-        total / 3600,
-        (total % 3600) / 60,
-        total % 60
-    )
+    let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
+
+    if hours > 0 {
+        format!("{hours}时{minutes}分{seconds}秒")
+    } else if minutes > 0 {
+        format!("{minutes}分{seconds}秒")
+    } else {
+        format!("{seconds}秒")
+    }
 }
 
 impl Render for PbixApp {
