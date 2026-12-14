@@ -891,8 +891,95 @@ fn format_uptime(elapsed: Duration) -> String {
 
 impl Render for PbixApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let background = cx.theme().background;
+        let page = cx.theme().background;
         let foreground = cx.theme().foreground;
+        let maximized = window.is_maximized();
+
+        div()
+            .id("app-root")
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(page)
+            .text_color(foreground)
+            .p_2()
+            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
+                if let Some(path) = paths.0.iter().find(|p| is_pbix(p)) {
+                    view.load(path.clone(), cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_2()
+                    .child(self.render_left_card(cx))
+                    .child(self.render_right_card(maximized, cx)),
+            )
+    }
+}
+
+impl PbixApp {
+    /// 左边那张卡片: 字标 + 打开文件的图标, 下面是表列表。
+    fn render_left_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = cx.theme().secondary;
+        let border = cx.theme().border;
+        let radius = cx.theme().radius_lg;
+
+        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
+
+        div()
+            .flex()
+            .flex_col()
+            .w(px(264.))
+            .flex_shrink_0()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
+            .bg(surface)
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h_10()
+                    .pl_4()
+                    .pr_2()
+                    .child(div().text_sm().child("pbix2csv"))
+                    // 空白处也能拖窗口
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
+                    .child(
+                        Button::new("choose-file")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .tooltip("打开 .pbix")
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+                    ),
+            )
+            .child(self.render_table_pane(cx))
+    }
+
+    /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条。
+    fn render_right_card(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let surface = cx.theme().secondary;
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let radius = cx.theme().radius_lg;
+
+        let path_text = match &self.file {
+            Some(path) => path.display().to_string(),
+            None => "未选择文件".into(),
+        };
 
         let body = if self.file.is_none() {
             div()
@@ -904,94 +991,53 @@ impl Render for PbixApp {
         } else {
             div()
                 .flex()
-                .flex_row()
                 .flex_1()
                 .min_h_0()
-                .child(self.render_table_pane(cx))
                 .child(self.render_column_pane(cx))
                 .into_any_element()
         };
 
         div()
-            .id("app-root")
             .flex()
             .flex_col()
-            .size_full()
-            .bg(background)
-            .text_color(foreground)
-            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                if let Some(path) = paths.0.iter().find(|p| is_pbix(p)) {
-                    view.load(path.clone(), cx);
-                }
-            }))
-            .child(self.render_title_bar(window.is_maximized(), cx))
-            .child(body)
-            .child(self.render_footer(cx))
-    }
-}
-
-impl PbixApp {
-    fn render_title_bar(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
-        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
-
-        let path_text = match &self.file {
-            Some(path) => path.display().to_string(),
-            None => "未选择文件".into(),
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .h_10()
-            .border_b_1()
+            .flex_1()
+            .min_w_0()
+            .rounded(radius)
+            .border_1()
             .border_color(border)
+            .bg(surface)
+            .overflow_hidden()
             .child(
                 div()
-                    .flex_shrink_0()
-                    .pl_4()
-                    .pr_3()
-                    .text_sm()
-                    .child("pbix2csv"),
-            )
-            .child(
-                div().flex_shrink_0().pr_3().child(
-                    Button::new("choose-file")
-                        .outline()
-                        .xsmall()
-                        .label("选择…")
-                        .disabled(busy)
-                        .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
-                ),
-            )
-            .child(
-                div()
-                    .id("title-drag")
                     .flex()
-                    .flex_1()
-                    .min_w_0()
                     .items_center()
-                    .justify_center()
-                    .h_full()
-                    .window_control_area(WindowControlArea::Drag)
+                    .gap_2()
+                    .h_10()
+                    .pl_4()
+                    .pr_2()
                     .child(
                         div()
-                            .max_w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(path_text),
-                    ),
+                            .id("title-drag")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(path_text),
+                            ),
+                    )
+                    .child(self.render_export_settings(cx))
+                    .child(self.render_window_buttons(maximized, cx)),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pr_2()
-                    .child(self.render_export_settings(cx)),
-            )
-            .child(self.render_window_buttons(maximized, cx))
+            .child(body)
+            .child(self.render_footer(cx))
     }
 
     /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
@@ -1141,8 +1187,9 @@ impl PbixApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .w_12()
-                .h_full()
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(6.))
                 .text_color(muted)
                 .window_control_area(area)
                 .hover(move |style| style.bg(hover))
@@ -1166,8 +1213,8 @@ impl PbixApp {
         div()
             .flex()
             .items_center()
+            .gap_1()
             .flex_shrink_0()
-            .h_full()
             .child(button("win-min", IconName::Minus, WindowControlArea::Min, cx))
             .child(button(
                 "win-max",
@@ -1207,16 +1254,15 @@ impl PbixApp {
     }
 
     fn render_table_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
         let mut list = div().flex().flex_col().gap_1();
         if self.tables.is_empty() {
             list = list.child(div().px_3().py_2().text_sm().text_color(muted).child(
-                if self.stage == Stage::Loading {
-                    "正在读取"
-                } else {
-                    "没有可导出的表"
+                match self.stage {
+                    Stage::Loading => "正在读取",
+                    Stage::Empty => "还没有打开文件",
+                    _ => "没有可导出的表",
                 },
             ));
         }
@@ -1310,17 +1356,15 @@ impl PbixApp {
         div()
             .flex()
             .flex_col()
-            .w_64()
-            .flex_shrink_0()
-            .border_r_1()
-            .border_color(border)
+            .flex_1()
+            .min_h_0()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
                     .px_4()
-                    .h_10()
+                    .h_9()
                     .child(div().text_xs().text_color(muted).child("表"))
                     .child(div().flex_1())
                     .child(

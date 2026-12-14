@@ -7,6 +7,7 @@
 //! 所以最小化/最大化/关闭由 `app.rs` 里的三个 `WindowControlArea` 负责.
 
 mod app;
+mod palette;
 mod window_fix;
 mod worker;
 
@@ -18,6 +19,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            palette::apply(cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {

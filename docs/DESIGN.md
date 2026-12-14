@@ -521,6 +521,32 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`�
 
 改的文件: `core/src/export.rs`(枚举 + 两处上报)、`cli/src/main.rs`、`gui/src/worker.rs`(`Event::Preparing`)、`gui/src/app.rs`(`preparing` 字段 + 两态状态栏与进度条)。`cargo test` 14 个仍全过。
 
+### 10.12 外壳改成"两张卡片"
+
+参考 winc / Peek 那种编辑器外壳(用户给的截图): 画布是米色, 左树右文档各是一张浅一点的卡片, 卡片之间留 8px 空隙、不画分隔竖线。
+
+结构:
+
+```
+页面底色 #EFEAE0, 四边留 8px
+┌ 左卡片 264 (#FAF8F3, 圆角 10) ┐ 8px ┌ 右卡片 (flex, 同色同圆角) ────────────┐
+│ pbix2csv           [打开 .pbix] │     │ 路径(拖拽区)      全部引号 · CRLF  − □ × │
+│ 表 1/1 全选 全不选              │     │ 列 已选 22/22        隐藏列 全选 全不选 │
+│ [x] s6_types  5 行 · 22 列      │     │ 列清单…                                │
+│                                │     │ ───────────────────────────────────── │
+└────────────────────────────────┘     │ 状态 / 耗时                        导出 │
+                                       └────────────────────────────────────────┘
+```
+
+- 打开文件的入口变成左卡片右上角一个 `folder-open` 图标按钮(带 tooltip), 窗口三键放到右卡片右上角, 都是 26×26、圆角 6 的小按钮;
+- 两处 header 的空白都挂了 `WindowControlArea::Drag`, 中间没有系统标题栏, 拖窗口靠这两条;
+- 卡片 `.rounded(radius_lg).border_1().overflow_hidden()`: 圆角靠 `overflow_hidden` 裁掉里面列表的直角, 否则列表背景会把下面两个圆角顶成方角;
+- 表列表原来那圈 `w_64 / border_r_1` 删掉, 宽度交给左卡片, 竖线由"两张卡片之间的空隙"替代。
+
+**配色只改全局语义色**: 新文件 `gui/src/palette.rs`, 在 `gpui_kit::init` 之后调 `Theme::update`, 一次改掉 `background / secondary / muted / border / foreground / muted_foreground / selection / primary* / scrollbar*` 与 `radius / radius_lg`。这样按钮、输入框、单选点、进度条、滚动条全部跟着变暖, 不用在每个控件上覆写颜色; 主按钮是墨色底(比彩色更贴这套米色)。
+
+**坑**: `Theme` 的字段是 `Hsla`, 直接写 `rgb(0x...)` 编译不过, 要 `.into()`; 另外 `Theme::global_mut` 只改 `colors`, 不改 `tokens`(渲染用的那份)且不刷新窗口, 一定走 `Theme::update`。验证方式同样是屏幕取色: 页面 `239,234,224`、卡片 `250,248,243`, 两张卡片之间那条缝也是页面色, 说明确实是空隙而不是描边。
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)
