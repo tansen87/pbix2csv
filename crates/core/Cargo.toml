@@ -1,0 +1,15 @@
+[package]
+name = "pbix2csv-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "直读 .pbix 文件导出 CSV 的核心库"
+
+[dependencies]
+thiserror.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+rusqlite.workspace = true
+memmap2.workspace = true
+pbix2csv-xpress9 = { workspace = true }

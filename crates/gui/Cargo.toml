@@ -1,0 +1,12 @@
+[package]
+name = "pbix2csv-gui"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "pbix2csv 桌面端（gpui-kit）"
+
+# 目前不参与 workspace 构建（根 Cargo.toml 里 exclude）：
+# gpui-kit 依赖很重，等 core 稳定到 S9 再打开。
+[dependencies]
+pbix2csv-core = { path = "../core" }
+gpui-kit = "0.13"

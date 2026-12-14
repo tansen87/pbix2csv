@@ -1,0 +1,15 @@
+[package]
+name = "pbix2csv-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "pbix2csv 命令行"
+
+[[bin]]
+name = "pbix2csv"
+path = "src/main.rs"
+
+[dependencies]
+pbix2csv-core = { workspace = true }
+clap = { workspace = true }

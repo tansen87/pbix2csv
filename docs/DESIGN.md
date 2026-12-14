@@ -1,0 +1,528 @@
+# pbix2csv 设计方案：直读 .pbix 导出 CSV
+
+> 状态：v2 设计稿（路线定型：**不连 Power BI Desktop 引擎，直接解析 .pbix 文件**）
+> 目标：本地 .pbix → 每张表一个严格正确的 CSV；快、稳、可脚本化。
+> 上一版（多路线评估 + DaxStudio 慢的源码分析）见 `docs/archive/v1-路线评估与DaxStudio现状分析.md`。
+
+---
+
+## 1. 决策记录
+
+选"直读文件"，意味着接受三个代价、换来三个好处：
+
+| 放弃 | 换到 |
+|---|---|
+| 不能跑 DAX（只能按列 dump 表） | 不用开 Desktop，不用抢那个随机端口 |
+| 拿不到 measure、RLS 过滤后的视图 | 没有协议层（DIME / BXML / XPRESS / GSS-API），不用碰 Microsoft 私有传输 |
+| 行序是 VertiPaq 存储序，与原导入序不同 | 可跨平台、可进 CI、可批量跑一堆 pbix |
+
+还有一个**必须知道的安全含义**：文件里存的是全量数据，RLS 只存在于引擎的求值阶段。所以直读导出**会绕过行级权限**——工具只应给有文件访问权的人用，CLI 里要有明确提示，不要做成共享服务。
+
+---
+
+## 2. 格式分层
+
+```
+.pbix  (ZIP)
+└── DataModel            原始 ZIP 条目，内含带自身压缩的备份流
+    ├── 形态 A：未压缩 ABF       签名 STREAM_STORAGE_SIGNATURE_)!@#$%^&*(
+    ├── 形态 B：XPress9 单线程   签名 "This backup was created using XPress9 compression."
+    └── 形态 C：XPress9 多线程   签名 "This backup was created using multithreaded XPrs9."
+        ↓ 解压
+      ABF 备份
+        ├── BackupLogHeader @ offset 72（4 KB）→ 虚拟目录的 offset/size
+        ├── VirtualDirectory（路径/大小/偏移 列表）
+        └── BackupLog（按 StoragePath 对齐的清单）
+        ↓ 展开
+      VertiPaq 工作区
+        ├── metadata.sqlitedb       语义元数据（表/列/分区/存储映射）
+        ├── <Table> (<ID>).tbl/     表数据：每列一个分区目录
+        │     └── *.dictionary  *.hidx  *.idf  *.idfmeta
+        ├── H$<Table>.../           列层次结构
+        └── R$<Table>.../           关系
+```
+
+解析链的**语义中心是 `metadata.sqlitedb`**：先读它，拿到"哪个逻辑列对应哪个存储文件、用字典还是值编码、该按什么类型输出"，再去解二进制。反过来做（先猜二进制）几乎不可能对。
+
+---
+
+## 3. 逐层实现规格
+
+### 3.1 ZIP 层
+
+用 `zip` crate 打开，遍历条目，重点 `DataModel`（其余 `Report/Layout`、`Metadata`、`DataMashup`、`Settings`、`SecurityBindings`、`Version` 只做展示/诊断）。
+
+注意：`DataModel` 可能是 STORED（无压缩）也可能是 DEFLATE；**不要先整体解到内存**，用流式读取前 102 字节判形态，再决定后续路径。
+
+### 3.2 形态识别
+
+读前 102 字节，命中第 2 节三个签名之一。三者终点相同（ABF），只是前处理不同：
+
+- A：直接当 ABF 解析；
+- B/C：先过 XPress9 解压，再当 ABF 解析；C 在 chunk 流前面多一段"块数/块大小"头部，适合并行解码。
+
+### 3.3 XPress9 解压（**全项目最大未知，先做 spike**）
+
+已知的容器结构：
+
+- 每个 chunk：`uncompressed_size: u32 LE | compressed_size: u32 LE | node`
+- node 前 32 字节是 XPress9 头：magic `0x4e86d72a`、原始大小、编码大小、Huffman 表标志位、会话签名、块索引、CRC32；之后才是压缩载荷。
+
+未确认的部分：载荷到底是 MS-XCA 的 LZ77（社区资料倾向于"XPress9 是 MS-XCA LZ77 外面套了两字段的封装"）还是带独立 Huffman 表的变体。
+
+**验证策略（重要，避免陷进去）**：
+
+1. 先用 Windows 自带的解压 API（`RtlDecompressBufferEx`，COMPRESSION_FORMAT_XPRESS）当 **oracle**：拿一个小 pbix，用它对 chunk 解压，看 CRC32 是否匹配、解出来的字节流开头是否是 ABF 结构。5 分钟就能知道"是不是纯 LZ77"。
+2. oracle 通过 → 写纯 Rust 解码器，逐 chunk 与 oracle 对拍（这是唯一靠谱的验收方式）。
+3. oracle 不通过 → 说明有独立 Huffman 表，按 node 头里的标志位与表结构实现，工作量 +3~5 天。
+4. 兜底方案：Windows 下直接调 `RtlDecompressBufferEx`（工具本来就 Windows 优先），把纯 Rust 解码器当二期优化。
+
+Rust 侧可先试 `ms-compress`（实现了 XPRESS / LZNT1），能覆盖就不用自己写。
+
+### 3.4 ABF 层
+
+- `BackupLogHeader` 固定在 offset 72，长 4 KB，给出虚拟目录的偏移与长度；
+- `VirtualDirectory`：条目化的路径/大小/偏移；
+- `BackupLog`：XML 清单，按 `StoragePath` 与虚拟目录对齐；
+- 三者对齐后得到文件日志：`(Path, FileName, StoragePath, Size, OffsetHeader)`，每条对应工作区里一个真实文件。
+
+实现上不要真的落盘展开（几十 GB 的模型会炸盘），用"虚拟只读文件系统"：一个 `trait Vfs { fn open(&self, entry) -> impl Read }`，直接按偏移切片读，`.idf` 的随机访问也不需要临时文件。
+
+### 3.5 工作区布局
+
+- `metadata.sqlitedb`：普通 SQLite 文件，`rusqlite`（bundled feature）直接打开，无需展开到磁盘——可以把它也做成 VFS 上的内存/流式读取。
+- 表目录 `<Table> (<TableID>).tbl` 下按分区/列分子目录；列存储是四个文件：`.dictionary`（字典，Huffman 压缩）、`.hidx`（哈希索引）、`.idf`（实际数据段）、`.idfmeta`（段元数据）。
+
+### 3.6 元数据（sqlitedb）
+
+第一阶段只需要四类信息，`rusqlite` 查出来即可：
+
+| 需要什么 | 来源 |
+|---|---|
+| 表清单、表名、是否隐藏 | TMSCHEMA 的表定义 |
+| 列清单、列名、DataType、是否隐藏、排序列 | TMSCHEMA 的列定义 |
+| 表 → 分区（含增量刷新多分区） | TMSCHEMA 的分区定义 |
+| 逻辑列 → 存储路径 / 编码方式 / 字典 ID | TMSCHEMA 的列存储信息 |
+
+读取时**必须排除内部列** `RowNumber`（VertiPaq 的存储位置，不是用户数据），并默认过滤隐藏列（`--include-hidden` 打开）。
+
+### 3.7 列数据解码
+
+每列的数据在若干 segment 里（segment 是 VertiPaq 的压缩单元，通常 ≤100 万行）：
+
+1. 读 `.idfmeta` 拿到 segment 清单与每段的位宽/偏移；
+2. 解 `.idf` 载荷：**Hybrid RLE + bit packing**（游程 + 定宽/变宽位打包）；
+3. 把解出的内部 ID 映射成值：
+   - 有字典的列（字符串、高基数字典列）：查 `.dictionary`（Huffman 压缩，需先整表解出）；
+   - 值编码列（数值/日期）：按位宽与缩放还原。
+4. 按存储类型转成文本（对外统一是 string，规则见 3.8）。
+
+### 3.8 输出契约：对外一切皆文本
+
+**决策：CSV 的每一列一律输出为字符串，不区分类型。**
+
+理由就是你那句"CSV 没有数据类型"：任何类型输出到 CSV 都只是"文本 + 下游自己推断"。我们擅自输出 `1.5E+3`、`01/02/2024`、或者带括号的负数，等于把解释权交给了别人的 locale。统一成文本之后，输出契约变稳定（每格都是字符串）、不用跟下游的格式化规则打架，代码里也砍掉 double 最短表示、decimal 精度矩阵、bool 风格开关这一整片逻辑。
+
+但要分清两层，**"对外全 string" 不等于 "内部不需要类型"**：
+
+| 层 | 要类型吗 | 说明 |
+|---|---|---|
+| 解码（内部 ID → 值） | **要** | Decimal 是缩放整数，不知道 scale 就会少 4 位小数；DateTime 是刻度不是原值；String 必须查字典 |
+| 输出（值 → 文本） | **要，但只有一种** | 每种存储类型转成它最自然、最无歧义的文本，不再提供格式开关 |
+
+所以 3.7 的解码完整保留，3.8 只规定"转成什么文本"。规则全部是固定不变式，绝不跟 locale 走：
+
+| 存储类型 | 输出文本 | 细节 |
+|---|---|---|
+| String | 原样 UTF-8 | 空串与 NULL 都落成空字段 |
+| Int64 | 十进制整数 | 无千分位、无前导零、负数用 `-` |
+| Decimal | 定点小数 | 小数点固定 `.`，按列 scale 保留尾零（`1.5000`）；`--trim-zeros` 去掉 |
+| Currency | 定点小数（4 位） | 同上 |
+| Double | 最短往返表示 | 走 `ryu`，不输出科学计数法 |
+| Boolean | `true` / `false` | `--bool 1/0` 可切 |
+| DateTime | `yyyy-MM-dd HH:mm:ss` | `--datetime iso` 切 `T` 分隔；不带时区 |
+| Binary | 空 + 告警 | `--binary base64` 可开 |
+
+空值策略要显式：默认写空字段（`a,,c`）；`--null-text NULL` 可写占位符。开了 `--quote all` 时空值会呈现为 `""`，与裸空字段在标准解析器里等价——要在下游区分 NULL 和空串，就靠 `--null-text`。
+
+**代价要提前说清**：全文本意味着类型判断全部推到下游。pandas / DuckDB 读 CSV 会自动推断，但推断规则不保证是你要的（`""` 和裸空字段都变 NaN，纯数字串会变 int/float，`20240101` 可能被当整数）。要确定类型，就在读入时显式指定 dtype，别靠推断——这也是"CSV 无类型"的固有成本，不是实现缺陷。
+
+**解码侧的存储细节仍要靠对拍定，不靠猜**（见第 6 节）。DateTime 到底存的是 OLE 双精度还是 int64 刻度、Decimal 的 scale 从哪来，这两格最容易写错，而且错了不会报错、只会静默输出错值。
+
+### 3.9 行拼装与内存模型
+
+VertiPaq 是列存，CSV 是行存，中间必须转置。做法：
+
+```
+for segment in table.segments:          # 通常 100 万行/段
+    let cols: Vec<Vec<Value>> = 各列 decode(segment)   # 并行解码，受 --threads 控制
+    for row in 0..segment.rows:
+        sink.write_row(row)
+    # 段结束即释放，峰值内存 = 段行数 × 列数 × 平均单元格宽度
+```
+
+峰值内存与**表总行数无关**，只与段大小有关，这是这条路比"引擎导出"更稳的地方。字符串字典在整表范围内共享，需要常驻（大文本列是唯一的内存风险点，可加 `--columns` 做列裁剪）。
+
+---
+
+## 4. CSV 写出（你这批脏字段的正面处理）
+
+你确认的四类内容：**和分隔符相同的字符、CR、LF、TAB、双引号**。逐条对应的规则：
+
+| 字段内容 | 必须做的处理 | 说明 |
+|---|---|---|
+| 含分隔符（`,`） | 整字段加引号 | 只要加引号，分隔符冲突在 CSV 语义里就**不再是问题** |
+| 含 CR / LF | 整字段加引号 | 这是"错行"的头号元凶：字段内换行未加引号，下游按行切就全乱 |
+| 含 `"` | 加引号 + 内部 `"` 双写 | |
+| 含 TAB | CSV 里合法，可不加引号 | 只有导出成 TSV 时才致命 → `--format tsv` 时视为需引号 |
+| 纯数字/日期 | 可不加引号 | |
+
+**为什么会错行**：不是字段"有毒"，是写出时漏了引号或漏了转义。所以这不是概率问题，是确定性可以修好的。
+
+### 4.1 两档引号策略
+
+既然对外一切皆文本（3.8），引号策略只留两档：
+
+| | minimal | all（默认） |
+|---|---|---|
+| 含分隔符 / CR / LF / `"` | 加引号 | 加引号 |
+| 普通值 | 不加 | 加 |
+| 空值 | 不加 | 加（呈现为 `""`） |
+
+**默认 `all`**：全字段加引号，任何分隔符冲突都免疫，Excel / pandas / DuckDB 全部正确解析，代价只是每字段多 2 字节。这和"一切皆文本"是同一思路的两面——把不确定性从两头都收干净。
+
+### 4.2 兜底：把换行压平
+
+有些下游（Excel 透视、某些 BI 导入、`splitlines()` 脚本）就是不认引号里的换行。给一个显式开关：
+
+```
+--sanitize none            # 默认，原样保留（数据保真）
+--sanitize space           # CR / LF / TAB → 空格
+--sanitize escape          # CR / LF / TAB → \r \n \t 字面量（可逆）
+--sanitize unit-sep        # → U+241F 等可见占位符
+```
+
+`sanitize` 一旦开启就**不是无损导出**了，CLI 必须在 stderr 打一行提醒，并写进 manifest。
+
+### 4.3 两道校验
+
+1. **逐行列数断言**：`cells.len() == ncols`，不匹配立即中断，把原始行 dump 到 `<file>.bad.log`，绝不静默错位；
+2. **`--verify`**：写完后重新真解析一遍 CSV（正确处理引号内换行），核对每行列数与总行数 == 引擎侧行数。
+
+### 4.4 writer
+
+```rust
+pub struct CsvSink<W: Write> {
+    w: BufWriter<W>,        // 4 MB
+    delim: u8,              // b','
+    crlf: bool,
+    ncols: usize,
+    quote_all: bool,        // 默认 true：全字段加引号
+    row: Vec<u8>,           // 复用
+}
+
+fn needs_quote(&self, b: &[u8]) -> bool {
+    self.quote_all || b.iter().any(|&c| c == b'"' || c == self.delim || c == 13 || c == 10)
+}
+
+fn write_row(&mut self, cells: &[&[u8]]) -> io::Result<()> {
+    assert_eq!(cells.len(), self.ncols, "column count mismatch");
+    self.row.clear();
+    for (i, v) in cells.iter().enumerate() {
+        if i > 0 { self.row.push(self.delim); }
+        if self.needs_quote(v) {
+            self.row.push(b'"');
+            for &c in *v { if c == b'"' { self.row.push(b'"'); } self.row.push(c); }
+            self.row.push(b'"');
+        } else {
+            self.row.extend_from_slice(v);
+        }
+    }
+    if self.crlf { self.row.push(13); }
+    self.row.push(10);
+    self.w.write_all(&self.row)   // 一行一次 write，不是一格一次
+}
+```
+
+**编码固定 UTF-8（无 BOM），不做开关**：使用方明确不需要 Excel，UTF-8 一路到底最省事，也避免"有没有 BOM"这种隐性差异进到下游。EOL 默认 CRLF（改成 LF 只是习惯问题，两种都被正常解析器接受）。
+
+---
+
+## 5. CLI
+
+```
+pbix2csv list   model.pbix                      # 表 / 列 / 行数 / 编码方式，先看清再导
+pbix2csv export model.pbix -o out/
+    --tables Sales,Product[,]
+    --columns "Sales:ProductKey,Amount"
+    --preset plain|flat|minimal
+    --quote all|minimal                  # 默认 all
+    --eol crlf|lf                        # 默认 crlf
+    --sanitize none|space|escape|unit-sep
+    --null-text ""                       # 空值占位，默认空字段
+    --trim-zeros                         # Decimal 去掉尾零（默认保留）
+    --datetime "yyyy-MM-dd HH:mm:ss"
+    --bool true|1
+    --delimiter ","
+    --include-hidden
+    --threads 4
+    --verify
+    --format csv|tsv|parquet
+```
+
+输出编码固定 UTF-8 无 BOM，没有 `--encoding` 开关。
+
+三个预设，覆盖 90% 场景：
+
+- `--preset plain`（默认）：`quote=all, eol=crlf, sanitize=none`（无损，给程序读）
+- `--preset flat`：`plain` + `sanitize=space`（给"只认行"的下游，牺牲换行保对齐）
+
+---
+
+## 6. 验收：和金标准对拍
+
+格式工作最大的风险是"看起来对"。三层对拍，每层都必须过：
+
+1. **行数**：`list` 报的行数 == Desktop 里 `EVALUATE ROW("c", COUNTROWS('T'))`；
+2. **值集合**：Rust 导出与 `pbixray`（Python，同一份格式的成熟实现）按文本逐值比对（两边都按 3.8 的规则转换成同一文本），按行多重集比较（因为行序不同）；
+3. **抽样人工**：随机 50 行 × 全部列，与 Desktop 网格肉眼对，重点看 DateTime / Currency / 负数 / 空值 / 含引号与换行的字符串。
+
+建议把 1、2 做成一个 `tests/parity.rs`（`#[ignore]` 的手工测试），任何解码改动都跑一遍。
+
+---
+
+## 7. 里程碑
+
+| 阶段 | 内容 | 估时 | 完成判据 |
+|---|---|---|---|
+| **S0 探针** | 开 ZIP、识别三种形态、XPress9 chunk 结构 | 0.5 天 | ✅ 已完成：`pbix2csv probe` |
+| **S1 XPress9** | 移植 C 参考实现（`xpress9-python`，MIT）+ 容器扫描；单/多线程两种形态 | 2–4 天 | ✅ 已完成：`pbix2csv extract` |
+| **S2 ABF** | 虚拟目录 + BackupLog 对齐 + 文件清单 | 1–2 天 | ✅ 已完成：`pbix2csv abf` |
+| **S3 元数据** | 表/列/分区/存储映射（sqlitedb） | 2 天 | ✅ 已完成：`pbix2csv list` |
+| **S4 数值列** | `.idfmeta` + `.idf`（Hybrid RLE + 位打包），int/decimal/currency/double | 3 天 | 与 pbixray 数值逐值相等 |
+| **S5 字符串列** | 字典（Huffman）+ `.hidx` | 2–3 天 | 中文/emoji/超长文本逐值相等 |
+| **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | 抽样与 Desktop 字面一致 |
+| **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | 脏字段样本 100% 不错行 |
+| **S8 工程化** | 多表、并发、进度、manifest、错误信息 | 2–3 天 | 一个目录里 20 个 pbix 批量跑完不中断 |
+| **S9 GUI** | gpui-kit 壳：拖入 → 选表 → 进度 → 结果 | 3–5 天 | 全程不阻塞、可取消、进度不停顿 |
+
+合计 **4–5.5 周**（单人，熟悉 Rust 与 GPUI）。S1 若 oracle 不通要 +3~5 天；S9 可以随时穿插做（core 稳定后就能接 GUI）。
+
+**建议的推进节奏**：S0 → S1 立刻做，这两步能把"这事能不能成"彻底确认；S2–S4 做完就有一个"能导出数值列"的可演示版本，可以拿去验证性能假设；S5 是工作量与风险的第二高点。
+
+---
+
+## 8. 风险与未知
+
+1. **XPress9 是最大未知**。缓解：oracle 先行、纯 Rust 后补、Windows API 兜底。
+2. **Huffman 字典格式**未公开文档，需按 node 头标志位实现或用现成内核；这是 S5 的主要风险。
+3. **类型细节**（DateTime 存储形态、Currency 缩放、Decimal 精度、空值表示）必须靠对拍定，不要凭经验写。
+4. **行序 ≠ 原序**：VertiPaq 为提升 RLE 压缩会重排行。需要在 README 明确写出来，否则会被当成 bug。若要稳定顺序，可加 `--order-by` 做外部排序（多一遍 IO）。
+5. **多分区**：增量刷新的表有多个分区，按存储序拼接；段边界与分区边界不重合时注意行数校验。
+6. **新版 PBIX 的 V3 大模型格式**可能改 `DataModel` 布局，需要版本探测 + 明确报错，不要静默出错。
+7. **加密/受保护/带敏感度标签的文件**读不了 → 明确报"不支持"，别抛晦涩错误。
+8. **DirectQuery 模型**：本地没有数据，只能导出"空表"，`list` 阶段就该提示。
+9. **RLS 被绕过**：见第 1 节，CLI 要有提示。
+10. **格式知识来自社区逆向**（pbixray 等公开资料），不要复制其代码；只用行为与文档做参考，实现独立写。
+11. **全文本输出的固有损失**：CSV 没有类型，所有列都按字符串落地，下游要自己转。pandas / DuckDB 会自动推断，但 `""` 和裸空字段都变 NaN、纯数字串会变数值、`20240101` 可能被当整数——需要确定类型就读入时显式指定 dtype。真要保留类型就直接出 parquet。
+
+---
+
+## 9. 不做的事
+
+- 不跑 DAX、不评估 measure、不做 RLS 求值；
+- 不写 pbix、不改模型、不刷新；
+- 不做服务端 / 多人共享的导出服务（RLS 被绕过，见第 1 节）；
+- 不做云端 XMLA（那是另一个产品，见 archive 里的 v1）。
+
+---
+
+## 10. GUI（gpui-kit）
+
+### 10.1 工程结构
+
+core 必须与 UI 完全解耦，CLI 和 GUI 都只是薄壳：
+
+```
+pbix2csv/                  # workspace
+├── crates/core/           # 解析 + CSV 写出 + 进度事件；不依赖 gpui，不依赖 async 运行时
+├── crates/cli/            # clap 薄壳
+└── crates/gui/            # gpui-kit 应用
+    Cargo.toml  →  gpui-kit = "0.13"
+```
+
+`gpui-kit` 是 GPUI 之上的伞壳（`gpui-base` + `gpui-component` + 资源与主题），`use gpui_kit::*;` 就能拿到 GPUI 本体和 60+ 现成组件（表格、按钮、输入框、对话框、通知等），不用自己从零搭控件。开窗前必须先 `gpui_kit::init(cx)`。
+
+### 10.2 线程与进度（这是 GUI 唯一的难点）
+
+GPUI 的渲染与事件在一条线程上，**任何解析/解码都不能在这里跑**，否则窗口直接卡死。约定：
+
+- core 暴露同步的 `export(opts, &mut dyn FnMut(Event))`，不引入 tokio；
+- GUI 用 `cx.background_executor().spawn(...)` 把导出丢到后台，事件通过 channel 回传；
+- 前台用 `cx.spawn(async move |this, cx| { ... })` 消费事件，`this.update(cx, ...)` 里改状态、`cx.notify()` 触发重绘；
+- **进度事件必须节流**：每 100 ms 或每 5 万行发一次。逐行 `notify()` 会把渲染线程打满，表现是"进度条在动但窗口拖不动"。
+
+```
+事件：Opened(Vec<TableInfo>) | Progress { table, rows, bytes }
+      | TableDone { name, rows, elapsed } | Done(总耗时) | Failed(msg)
+```
+
+取消：core 持 `Arc<AtomicBool>`，每个 segment 边界检查一次；GUI 点取消即置位，等后台 JoinHandle 收尾（不要强杀，保证 `.part` 文件与 manifest 一致）。
+
+### 10.3 界面
+
+单窗口，四段式，避免多级弹窗：
+
+1. **顶部**：拖入区。`on_drop` 接 `ExternalPaths`，也支持"选择文件"。顺手展示文件大小、是否 DirectQuery（是就直接提示"本地无数据"）。
+2. **中部左侧**：表列表（虚拟滚动 + 搜索框）；勾选表后右侧列出列，可勾掉不想导的列。
+3. **中部右侧**：导出选项。编码固定 UTF-8 不出现；只留引号档（默认 all）、EOL、`sanitize`、空值占位、是否含隐藏列、线程数。**默认值就要能直接点"导出"**，不要逼用户先理解概念。
+4. **底部**：进度条 + `12,345,678 行 / 340 MB / 82 MB/s` + 取消按钮；完成后变成"打开目录"。
+
+状态机：`空 → 解析中 → 就绪(选表) → 导出中 → 完成 / 失败`。任一阶段失败都留在当前页显示原因，不要跳空白页。
+
+### 10.4 骨架（示意，按当前版本 API 校准）
+
+```rust
+fn main() {
+    Application::new().run(|cx: &mut App| {
+        gpui_kit::init(cx);                       // 必须先于开窗
+        cx.open_window(WindowOptions::default(), |_, cx| {
+            cx.new(|cx| AppRoot::new(cx))
+        }).unwrap();
+    });
+}
+
+// 点"导出"
+fn start_export(&mut self, cx: &mut Context<Self>) {
+    let opts = self.build_options();
+    let (tx, rx) = async_channel::bounded(256);
+    let cancel = self.cancel.clone();
+
+    cx.background_executor().spawn(async move {
+        pbix2csv_core::export(opts, cancel, |ev| { let _ = tx.try_send(ev); });
+    }).detach();
+
+    cx.spawn(async move |this, cx| {
+        while let Ok(ev) = rx.recv().await {
+            this.update(cx, |this, cx| { this.apply(ev); cx.notify(); }).ok();
+        }
+    }).detach();
+}
+```
+
+### 10.5 几个容易踩的点
+
+- **别在 `render` 里读文件**：GPUI 的 `render` 每帧都可能跑，任何 IO 都会变成卡顿。
+- **表/列列表用虚拟化**：几百张表、上千列的模型很常见，全量渲染会明显掉帧。
+- **路径与设置持久化**：上次的输出目录、线程数、引号档写进 `%APPDATA%\pbix2csv\settings.json`，下次开窗直接可用。
+- **大数字格式化**：进度里的行数用千分位，但**不要**用 locale 的 `NumberFormat`，自己插分隔符即可（否则不同系统显示不一致）。
+- **失败要好读**：把 core 的错误枚举映射成一句人话 + 一个"复制详情"按钮，不要把 `io::Error` 的 `Debug` 直接甩到界面上。
+
+---
+
+## 11. 实测记录（2026-12-14，样本 testdata/test.pbix）
+
+样本 28,836 字节，ZIP 内 9 个条目，`DataModel` 是 STORED（未再压缩），23,637 字节。`pbix2csv probe` 输出：
+
+```
+DataModel
+  形态         XPress9（单线程）
+  签名         "This backup was created using XPress9 compression."
+  签名长度     102 字节
+  chunk 数     1
+  解压后合计   452.0 KB（462848 字节）
+    #0   uncompressed=462848  compressed=23527  magic=ok payload=23495
+         node = 4e86d72a 00071000 0002df32 0006cab0 00000000 6df6ef06 00000000 84750dde
+```
+
+据此确认（与文档 3.3 的假设一致，但补上了精确边界）：
+
+| 项 | 实测值 |
+|---|---|
+| 签名 | UTF-16LE，50 字符 + 1 个 NUL = **102 字节** |
+| chunk 头 | `u32 uncompressed` + `u32 compressed`，**compressed 含 32 字节 node 头** |
+| node 头 | 32 字节，前 4 字节固定 `0x4e86d72a`，其后 7 个 u32 语义待 S1 确认 |
+| 载荷起点 | 102 + 8 + 32 = **142** |
+| 本样本 | 单 chunk 就装下整个 ABF（462 KB） |
+
+**Windows 自带解压 API 试过，全部不行**：`RtlDecompressBufferEx` 分别用 LZNT1(2)/XPRESS(3)/XPRESS_HUFF(4) 都返回 `0xC0000242`（STATUS_BAD_COMPRESSION_BUFFER），LZMS(5) 连 workspace 都查不到。结论：XPress9 不是 MS-XCA 里那几种格式，Windows 里没有现成解码器 —— 这与社区"xpress8 是 MS-XCA LZ77"的说法不冲突，XPress9 是另一个东西。
+
+因此 S1 走"移植参考实现"的路：`xpress9-python`（MIT）内含 Microsoft Xpress9 的 C 库，`pbixray`（MIT）展示了容器层用法。多线程形态的布局也一并确认：
+
+```
+跳过 102 字节签名后，依次读 5 个 u64：
+  main_chunks_per_thread, prefix_chunks_per_thread,
+  prefix_thread_count, main_thread_count, chunk_uncompressed_size
+然后：prefix_thread_count 个 group，再 main_thread_count 个 group；
+每个 group = chunks_per_thread 个 [u32,u32,payload]；
+**同一个 group 内共享一份历史窗口，必须顺序解压；group 之间互相独立，可并行**；
+输出顺序 = prefix groups 依次，再 main groups 依次。
+```
+
+这条"group 内顺序、group 间并行"的约束在实现时要写进类型里（一个 group 一个 decoder 实例），否则多线程样本会解出乱码。
+
+### 11.2 S1/S2 实测（同一份样本）
+
+解压：`DataModel` 23,637 字节 → **462,848 字节** ABF，1 个 chunk，**2.4 ms**（单线程 C 解码器）。头 32 字节 `ff fe 53 00 54 00 ...`，即 BOM + `STREAM_STORAGE_SIGNATURE_`，与 pbixray 的判定一致。
+
+ABF：**85 个条目**（头部记 `Files=88`），合计 355,735 字节。三段 XML 的**编码不统一**，这点文档里原本没写，实现时踩了一次：
+
+| 段 | 位置 | 编码 |
+|---|---|---|
+| `BackupLogHeader` | offset 72，长度 **4024**（页 4096 减去 72 字节签名） | UTF-16LE，无 BOM，页尾 `\0` 补齐 |
+| `VirtualDirectory` | `m_cbOffsetHeader`=438272，`DataSize`=24366 | **UTF-8** |
+| `BackupLog` | 虚拟目录里最后一个 `BackupFile`（`LOG`，offset 359971，size 76902） | **UTF-16LE + BOM** |
+
+坑：头部不是"从 72 读 4096 字节"，那会多读 72 字节把下一段的二进制吃进来；正确长度是 `0x1000 - 72 = 4024`，并在第一个 NUL 处截断。
+
+### 11.3 metadata.sqlitedb 结构（S3 的依据）
+
+导出来是标准 SQLite 3（316 KB，68 张表）。**表名不带 `TMSCHEMA_` 前缀**，直接叫 `Table` / `Column` / `Partition`…… 关键几张与关联路径：
+
+```
+Table (ID, Name, IsHidden, SystemFlags, TableStorageID)
+  └─ Column (ID, TableID, ExplicitName, ExplicitDataType, IsHidden, ColumnStorageID, Type)
+       └─ ColumnStorage (ID, ColumnID, StoragePosition, DictionaryStorageID,
+                         Statistics_RowCount, Statistics_DBType, Statistics_XMType)
+            ├─ DictionaryStorage (ColumnStorageID, Type, DataType, StorageFileID, Size)
+            └─ ColumnPartitionStorage (ColumnStorageID, PartitionStorageID, SegmentStorageID, StorageFileID)
+                 ├─ SegmentStorage (StorageFileID → *.idfmeta, SegmentCount)
+                 └─ StorageFileID → *.idf
+StorageFile (ID, StorageFolderID, FileName)
+StorageFolder (ID, Path)      -- 形如 "GL TEST (12).tbl\27.prt"
+```
+
+样本里的实际情况：13 张表，其中 12 张是 `SystemFlags=1`、名字形如 `H$GL TEST (12)$year (15)` 的内部层次表，**只有 1 张用户表 `GL_TEST`**（100 行、12 列 + `RowNumber`）。这也说明 `list` 阶段必须按 `SystemFlags` 过滤，否则会把内部表全列出来。
+
+> 顺带一个结论：这个样本是"12 列全 text + 100 行"的极小模型，能验证正确性，但验证不了 segment 边界与性能，后面仍需要一份大样本。
+
+### 11.4 big.pbix（2.2 GB，多线程形态）
+
+| 项 | 实测值 |
+|---|---|
+| ZIP | 2,354,852,395 字节，`DataModel` STORED |
+| 形态 | XPress9 多线程（`"This backup was created using multithreaded XPrs9."`） |
+| 组头 | `main_chunks_per_thread=148`、`prefix_chunks_per_thread=149`、`prefix_thread_count=7`、`main_thread_count=3`、`chunk_uncompressed_size=2 MiB` |
+| chunk | **1487 个，分 10 个 group** |
+| 解压后 | **3,118,010,368 字节（2.9 GB）** |
+| 耗时 | `list` 全流程 **13.6 s**（解压 2.9 GB + ABF 解析 + 查 sqlitedb） |
+| ABF | 40 个条目，3,117,953,195 字节；头部在 3,117,998,080 |
+| 模型 | 1 张用户表 `G10`，**152,008,007 行 × 5 列，5 列全是 String** |
+| 存储 | `idx` 字典 197.9 MB、`idx` 数据段 395.9 MB（单 partition `20.prt`） |
+
+三条结论：
+
+1. 多线程布局与文档 11.1 的推断一致，**group 内顺序、group 间独立**；流式解压 + 临时文件 mmap 跑通，峰值内存与文件大小无关（Drop 时临时文件自动删掉）。
+2. 152M 行 × 5 列大致对应 **10–15 GB CSV**，这就是 S4/S7 的真实性能目标，而不是小样本那种 100 行。
+3. 这个样本 5 列全是 String，所以 decimal / datetime / currency 的解码分支**仍未被真实数据覆盖**（只有小样本的 `debit`/`credit` 两个 Double 列）。S4 的类型细节要么继续只用小样本，要么再补一份带日期/金额列的模型。
+
+---
+
+## 12. 参考资料
+
+- PBIXRay 文档（PBIX/ABF/XPress9/VertiPaq 解码的公开说明与 API 行为）：https://www.pbixray.com/docs/
+- PBIXRay：DataModel 分层（ZIP → XPress9 → ABF → VertiPaq 工作区）：https://www.pbixray.com/posts/datamodel-engine/
+- PBIXRay：`.idf` / `.idfmeta` 列数据重建：https://www.pbixray.com/posts/
+- VertiPaq 字典与哈希索引：同上站点
+- DaxStudio 导出实现（对照，仅作行为参考）：`src/DaxStudio.Core/Exports/ExportDataWizardModel.cs`
+- XPress9 与 MS-XCA 的关系、Windows 自带解码器：https://www.pbixray.com/posts/

@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli", "crates/xpress9"]
+# GUI 暂不进 workspace：`gpui-kit` 依赖很重，等 core 稳定（S9）再加进来
+exclude = ["crates/gui"]
+default-members = ["crates/core", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+
+[workspace.dependencies]
+pbix2csv-core = { path = "crates/core" }
+pbix2csv-xpress9 = { path = "crates/xpress9" }
+thiserror = "2"
+zip = "2"
+quick-xml = "0.37"
+rusqlite = { version = "0.32", features = ["bundled"] }
+memmap2 = "0.9"
+clap = { version = "4", features = ["derive"] }
