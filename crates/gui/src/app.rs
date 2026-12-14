@@ -1,4 +1,4 @@
-//! 主界面。
+﻿//! 主界面。
 //!
 //! 一个窗口做一件事: 选 pbix → 选表与列 → 导出。所有耗时操作都交给 `worker` 线程,
 //! 这里只维护阶段状态和要显示的内容。
@@ -16,7 +16,9 @@ use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, IconName, Sizable};
@@ -134,7 +136,7 @@ impl PbixApp {
         let null_text = settings.null_text.clone();
         let null_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("空")
+                .placeholder("例如 NULL")
                 .default_value(null_text)
         });
 
@@ -254,14 +256,20 @@ impl PbixApp {
         cx.notify();
     }
 
-    fn toggle_quote(&mut self, cx: &mut Context<Self>) {
-        self.settings.quote_all = !self.settings.quote_all;
+    fn set_quote_all(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.settings.quote_all == value {
+            return;
+        }
+        self.settings.quote_all = value;
         self.settings.save();
         cx.notify();
     }
 
-    fn toggle_eol(&mut self, cx: &mut Context<Self>) {
-        self.settings.crlf = !self.settings.crlf;
+    fn set_crlf(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.settings.crlf == value {
+            return;
+        }
+        self.settings.crlf = value;
         self.settings.save();
         cx.notify();
     }
@@ -652,6 +660,46 @@ impl Render for Stopwatch {
     }
 }
 
+/// 浮层里的一档选择: 单选点 + 名称 + 一句人话解释。
+///
+/// 解释是必须的 —— 只有"全部 / 仅必要"两个词, 用户不知道它影响的是引号。
+fn option_row(
+    id: &'static str,
+    title: &'static str,
+    hint: &'static str,
+    checked: bool,
+    value: bool,
+    apply: fn(&mut PbixApp, bool, &mut Context<PbixApp>),
+    weak: WeakEntity<PbixApp>,
+    muted: Hsla,
+    hover: Hsla,
+) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .p_2()
+        .rounded_md()
+        .hover(move |style| style.bg(hover))
+        .child(
+            Radio::new(id).checked(checked).on_click(move |_, _, cx| {
+                if let Some(app) = weak.upgrade() {
+                    let _ = app.update(cx, |app, cx| apply(app, value, cx));
+                }
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().child(title))
+                .child(div().text_xs().text_color(muted).child(hint)),
+        )
+}
+
 /// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时。
 fn format_uptime(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
@@ -702,7 +750,6 @@ impl Render for PbixApp {
                 }
             }))
             .child(self.render_title_bar(window.is_maximized(), cx))
-            .child(self.render_toolbar(cx))
             .child(body)
             .child(self.render_footer(cx))
     }
@@ -713,6 +760,8 @@ impl PbixApp {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
+        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
+
         let path_text = match &self.file {
             Some(path) => path.display().to_string(),
             None => "未选择文件".into(),
@@ -721,15 +770,26 @@ impl PbixApp {
         div()
             .flex()
             .items_center()
-            .h_9()
+            .h_10()
             .border_b_1()
             .border_color(border)
             .child(
                 div()
                     .flex_shrink_0()
-                    .px_4()
+                    .pl_4()
+                    .pr_3()
                     .text_sm()
                     .child("pbix2csv"),
+            )
+            .child(
+                div().flex_shrink_0().pr_3().child(
+                    Button::new("choose-file")
+                        .outline()
+                        .xsmall()
+                        .label("选择…")
+                        .disabled(busy)
+                        .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+                ),
             )
             .child(
                 div()
@@ -750,7 +810,143 @@ impl PbixApp {
                             .child(path_text),
                     ),
             )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pr_2()
+                    .child(self.render_export_settings(cx)),
+            )
             .child(self.render_window_buttons(maximized, cx))
+    }
+
+    /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
+    ///
+    /// 点开是三项带解释的选择, 因为 `引号 全部` 这种写法看不出它是个开关,
+    /// 也看不出另一档是什么。
+    fn render_export_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let quote_all = self.settings.quote_all;
+        let crlf = self.settings.crlf;
+        let null_input = self.null_input.clone();
+        let weak = cx.entity().downgrade();
+        let summary = self.csv_summary();
+
+        Popover::new("export-settings")
+            .anchor(Anchor::TopRight)
+            .offset(px(6.))
+            .trigger(
+                Button::new("export-settings-trigger")
+                    .ghost()
+                    .xsmall()
+                    .label(summary)
+                    .tooltip("CSV 怎么写出来"),
+            )
+            .content(move |_, _, cx| {
+                let muted = cx.theme().muted_foreground;
+                let hover = cx.theme().muted.opacity(0.5);
+
+                let section = |title: &'static str| {
+                    div().text_xs().text_color(muted).child(title)
+                };
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .p_4()
+                    .w(px(336.))
+                    .child(div().text_sm().child("CSV 写出方式"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section("引号"))
+                            .child(option_row(
+                                "opt-quote-all",
+                                "全部字段",
+                                "每个字段都套引号，最保险",
+                                quote_all,
+                                true,
+                                PbixApp::set_quote_all,
+                                weak.clone(),
+                                muted,
+                                hover,
+                            ))
+                            .child(option_row(
+                                "opt-quote-min",
+                                "仅必要",
+                                "含逗号、换行、引号的字段才套，文件更小",
+                                !quote_all,
+                                false,
+                                PbixApp::set_quote_all,
+                                weak.clone(),
+                                muted,
+                                hover,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(section("换行"))
+                            .child(option_row(
+                                "opt-eol-crlf",
+                                "CRLF",
+                                "Windows 与 Excel 的默认换行",
+                                crlf,
+                                true,
+                                PbixApp::set_crlf,
+                                weak.clone(),
+                                muted,
+                                hover,
+                            ))
+                            .child(option_row(
+                                "opt-eol-lf",
+                                "LF",
+                                "Unix 换行，同样内容少一个字节",
+                                !crlf,
+                                false,
+                                PbixApp::set_crlf,
+                                weak.clone(),
+                                muted,
+                                hover,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(section("空值占位"))
+                            .child(div().w_full().child(Input::new(&null_input).small()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("空白单元格写成这段文字，留空就什么都不写"),
+                            ),
+                    )
+            })
+    }
+
+    fn csv_summary(&self) -> String {
+        let mut parts = vec![
+            if self.settings.quote_all {
+                "全部引号"
+            } else {
+                "仅必要引号"
+            }
+            .to_string(),
+            if self.settings.crlf { "CRLF" } else { "LF" }.to_string(),
+        ];
+
+        let null_text = self.settings.null_text.trim();
+        if !null_text.is_empty() {
+            parts.push(format!("空值 {null_text}"));
+        }
+
+        parts.join(" · ")
     }
 
     fn render_window_buttons(
@@ -809,59 +1005,6 @@ impl PbixApp {
                 cx,
             ))
             .child(button("win-close", IconName::Close, WindowControlArea::Close, cx))
-    }
-
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
-        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
-
-        let label = |text: &'static str, muted: Hsla| {
-            div().text_xs().text_color(muted).child(text)
-        };
-
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_6()
-            .h_11()
-            .border_b_1()
-            .border_color(border)
-            .child(
-                Button::new("choose-file")
-                    .outline()
-                    .small()
-                    .label("选择…")
-                    .disabled(busy)
-                    .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
-            )
-            .child(div().flex_1())
-            .child(label("引号", muted))
-            .child(
-                Button::new("quote-mode")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.settings.quote_all { "全部" } else { "仅必要" })
-                    .tooltip(if self.settings.quote_all {
-                        "每个字段都加引号"
-                    } else {
-                        "只给含分隔符或换行的字段加引号"
-                    })
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_quote(cx))),
-            )
-            .child(label("换行", muted))
-            .child(
-                Button::new("eol-mode")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.settings.crlf { "CRLF" } else { "LF" })
-                    .tooltip("行尾符")
-                    .on_click(cx.listener(|view, _, _, cx| view.toggle_eol(cx))),
-            )
-            .child(label("空值", muted))
-            .child(div().w_32().child(Input::new(&self.null_input).small()))
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
