@@ -119,7 +119,7 @@ pub struct PbixApp {
     cancel_requested: bool,
     polling: bool,
     null_input: Entity<InputState>,
-    uptime: Entity<Uptime>,
+    stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
     _window_closed: Subscription,
@@ -138,7 +138,7 @@ impl PbixApp {
                 .default_value(null_text)
         });
 
-        let uptime = cx.new(Uptime::new);
+        let stopwatch = cx.new(|_| Stopwatch::new());
 
         Self {
             worker: Arc::new(Worker::spawn()),
@@ -159,7 +159,7 @@ impl PbixApp {
             cancel_requested: false,
             polling: false,
             null_input,
-            uptime,
+            stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
@@ -305,6 +305,8 @@ impl PbixApp {
         self.cancel = Arc::new(AtomicBool::new(false));
         self.stage = Stage::Loading;
 
+        self.stopwatch
+            .update(cx, |stopwatch, cx| stopwatch.start("解析", cx));
         self.worker.send(Command::Open(path));
         self.start_polling(cx);
         cx.notify();
@@ -381,6 +383,8 @@ impl PbixApp {
         self.segments = 0;
         self.stage = Stage::Exporting;
 
+        self.stopwatch
+            .update(cx, |stopwatch, cx| stopwatch.start("导出", cx));
         self.worker.send(Command::Export {
             table,
             columns,
@@ -490,6 +494,7 @@ impl PbixApp {
         if finished {
             self.polling = false;
             self.cancel_requested = false;
+            self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
         }
         cx.notify();
         finished
@@ -551,24 +556,76 @@ struct ColumnRow {
     hidden: bool,
 }
 
-/// 本次运行的时长。
+/// 本次操作的耗时（解析 / 导出），不是程序开了多久。
 ///
-/// 单独一个实体: 每秒的重绘只落在这一小块上, 不会带着上千行的列清单一起重排。
-/// 200ms 轮询而不是整秒 sleep, 是为了让跳字落在真实秒边界上, 长期跑也不会漂。
-struct Uptime {
-    started: Instant,
+/// 解析完成或导出结束后就停住, 显示最后那次用了多久; 下一次操作开始时重新计时.
+/// 单独一个实体: 每秒的重绘只落在这一小块上, 不会带着上千行的列清单一起重排.
+/// 200ms 轮询而不是整秒 sleep, 是为了让跳字落在真实秒边界上, 长期跑也不会漂.
+struct Stopwatch {
+    label: &'static str,
+    started: Option<Instant>,
+    frozen: Option<Duration>,
+    /// 供渲染判断: 正在走还是已经停了
+    running: bool,
 }
 
-impl Uptime {
-    fn new(cx: &mut Context<Self>) -> Self {
+impl Stopwatch {
+    fn new() -> Self {
+        Self {
+            label: "解析",
+            started: None,
+            frozen: None,
+            running: false,
+        }
+    }
+
+    /// 开始计时; 已经在走就不打断(避免重复点导出时把前面的秒数清零)
+    fn start(&mut self, label: &'static str, cx: &mut Context<Self>) {
+        self.label = label;
+        if self.running {
+            return;
+        }
+        self.started = Some(Instant::now());
+        self.frozen = None;
+        self.running = true;
+        self.spawn_ticks(cx);
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(started) = self.started.take() {
+            self.frozen = Some(started.elapsed());
+        }
+        self.running = false;
+        cx.notify();
+    }
+
+    fn elapsed(&self) -> Option<Duration> {
+        match (&self.started, self.frozen) {
+            (Some(started), _) => Some(started.elapsed()),
+            (None, Some(frozen)) => Some(frozen),
+            (None, None) => None,
+        }
+    }
+
+    fn spawn_ticks(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let mut shown = 0u64;
+            let mut shown = u64::MAX;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(200))
                     .await;
 
-                let Ok(secs) = this.update(cx, |view, _| view.started.elapsed().as_secs()) else {
+                let Ok(state) = this.update(cx, |view, _| {
+                    view.running
+                        .then(|| view.started.map(|s| s.elapsed().as_secs()))
+                        .flatten()
+                }) else {
+                    break;
+                };
+
+                let Some(secs) = state else {
+                    // 已经停了, 这个循环就结束; 下次 start 会重新起一个
                     break;
                 };
                 if secs != shown {
@@ -580,20 +637,18 @@ impl Uptime {
             }
         })
         .detach();
-
-        Self {
-            started: Instant::now(),
-        }
     }
 }
 
-impl Render for Uptime {
+impl Render for Stopwatch {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        div()
-            .text_xs()
-            .text_color(muted)
-            .child(format_uptime(self.started.elapsed()))
+        let text = match self.elapsed() {
+            Some(elapsed) => format!("{} {}", self.label, format_uptime(elapsed)),
+            None => String::new(),
+        };
+
+        div().text_xs().text_color(muted).child(text)
     }
 }
 
@@ -1118,7 +1173,7 @@ impl PbixApp {
             .border_t_1()
             .border_color(border)
             .child(left)
-            .child(self.uptime.clone())
+            .child(self.stopwatch.clone())
             .child(actions)
     }
 }
