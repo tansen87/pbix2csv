@@ -5163,8 +5163,10 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "pbix2csv-core",
+ "raw-window-handle",
  "serde",
  "serde_json",
+ "windows 0.62.2",
 ]
 
 [[package]]

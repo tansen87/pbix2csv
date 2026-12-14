@@ -7,6 +7,7 @@
 //! 所以最小化/最大化/关闭由 `app.rs` 里的三个 `WindowControlArea` 负责.
 
 mod app;
+mod window_fix;
 mod worker;
 
 use app::PbixApp;
@@ -33,6 +34,8 @@ fn main() {
             };
 
             gpui_kit::open_window(options, cx, |window, cx| {
+                // 赶在第一帧之前把 DWM 描的强调色细线去掉
+                window_fix::remove_os_border(window);
                 cx.new(|cx| PbixApp::new(window, cx))
             })
             .detach_and_log_err(cx);

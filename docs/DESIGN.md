@@ -491,6 +491,21 @@ pbix2csv │ 选择… │ (拖拽区, 路径居中) │ 全部引号 · CRLF �
 
 **验证**: 手头三份样本都只有一张表, 所以用两个临时改动把多表路径跑了一遍(跑完已撤): ①同一张表重复进队列, 验证串行推进与收尾计数(`已导出 2 张表 · 4.2 KB`); ②在 `Opened` 里复制出一张假表 `T2_测试`, 验证多行 UI、勾选、`导出 2 张表` 文案与逐表落盘; 假表导出会在后台报"模型里没有表", 正好验到失败分支——红字提示、队列清空、按钮恢复可用, 第一张表的标记留着。取消分支用 big.pbix 实测: 半截文件被删除, 状态回到"已取消，未完成的文件已删除"。
 
+### 10.10 左/右/下那条蓝细线
+
+系统开着「强调色用于标题栏和窗口边框」时, Windows 会给每个带原生边框的窗口描一圈 1px 强调色线。我们把系统标题栏关掉、客户区自己填满, 那圈线就只剩左、右、下三条边露着。
+
+照 `Peek/docs/index.md` §platform::window::remove_os_border 的做法, 新建 `crates/gui/src/window_fix.rs`, 在 `open_window` 的闭包里、第一帧之前调一次:
+
+1. Win11 走 `DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)`, 按窗口改掉这个颜色, 投影保留;
+2. 这台机器是 Win10 19045, 该属性不存在、调用失败, 退回 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`——线正是非客户区画的, 关掉就没了。代价是 Win10 上没有系统投影, 缩放命中本来就是 gpui 自己的 `WM_NCHITTEST` 算的, 不受影响。
+
+取 HWND 用 `raw_window_handle::HasWindowHandle`(gpui 的 `Window` 实现了它), DWM 调用走 `windows` crate, 两者都只在 `cfg(windows)` 下引, 见 `crates/gui/Cargo.toml` 的 target 依赖。
+
+**中间试错**: 先按"Win10 上没有 `DWMWA_BORDER_COLOR` 就换 `DwmExtendFrameIntoClientArea(-1)` 玻璃化"改过一版, 实测那圈线照旧在(客户区边界第 1 个像素仍是 `0,120,215`), 还多出一层投影, 所以放弃玻璃化。
+
+**怎么验的**: 屏幕取色。`GetWindowRect`/`GetClientRect` 拿到窗口 1016×688、客户区 1000×680, 再 `CopyFromScreen` 逐像素打印四条边: 修之前客户区边界那一列有一个明显不同的像素(基线是 `49,49,49`, 玻璃化那版直接是强调色 `0,120,215`), 修之后边界从桌面色直接跳到内容白, 没有中间那一道。
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)
