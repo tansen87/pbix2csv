@@ -9,6 +9,7 @@ pub mod csv;
 pub mod dictionary;
 pub mod error;
 pub mod export;
+pub mod format;
 pub mod metadata;
 pub mod probe;
 pub mod xpress9;
