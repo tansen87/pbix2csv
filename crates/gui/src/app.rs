@@ -1766,6 +1766,15 @@ impl PbixApp {
                     .bg(surface)
                     .px_4()
                     .py_3()
+                    // 卡片和提示条颜色太近, 没有阴影就分不出层次
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
+                            .blur_radius(px(8.))
+                            .spread_radius(px(-3.)),
+                        BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
+                            .blur_radius(px(3.))
+                            .spread_radius(px(-3.)),
+                    ])
                     .child(body)
                     .child(close),
             )
