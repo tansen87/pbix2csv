@@ -94,7 +94,7 @@ jobs:
           }
           $api = "https://gitee.com/api/v5/repos/tansen87/pbix2csv"
           $tag = "v$env:VERSION"
-          $body = @{ access_token = $env:GITEE_TOKEN; tag_name = $tag; name = "pbix2csv $env:VERSION"; target_commitish = "master"; body = "见 GitHub Release" }
+          $body = @{ access_token = $env:GITEE_TOKEN; tag_name = $tag; name = "pbix2csv $env:VERSION"; target_commitish = "main"; body = "见 GitHub Release" }
 
           $existing = $null
           try {
