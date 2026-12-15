@@ -74,12 +74,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "v$env:VERSION" `
-            "installer\pbix2csv_${env:VERSION}_x64-setup.exe" `
-            "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256" `
-            --repo "tansen87/pbix2csv" `
-            --title "pbix2csv $env:VERSION" `
-            --generate-notes
+          $assets = @(
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe",
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
+          )
+          # 重跑同一个版本(手动补发/修流程)不该因为 release 已存在而失败, 直接覆盖附件
+          gh release view "v$env:VERSION" --repo "tansen87/pbix2csv" 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "v$env:VERSION" @assets --clobber --repo "tansen87/pbix2csv"
+          } else {
+            gh release create "v$env:VERSION" @assets `
+              --repo "tansen87/pbix2csv" `
+              --title "pbix2csv $env:VERSION" `
+              --generate-notes
+          }
 
       # 镜像一份到 Gitee: 国内直连 GitHub 的下载经常断, 应用里可以选源.
       # 需要仓库 secret `GITEE_TOKEN`; 没有就跳过, 不让 GitHub 那边的发布失败.
