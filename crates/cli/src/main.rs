@@ -76,6 +76,9 @@ enum Command {
         /// 空值写成什么文本
         #[arg(long, default_value = "")]
         null_text: String,
+        /// 把字段内的双引号换成这个字符(例如 `_`), 不填就按 RFC 4180 双写成 ""
+        #[arg(long)]
+        quote_to: Option<char>,
         /// 连隐藏列一起导
         #[arg(long)]
         include_hidden: bool,
@@ -334,6 +337,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             eol,
             sanitize,
             null_text,
+            quote_to,
             include_hidden,
         } => {
             use pbix2csv_core::csv::{CsvOptions, Sanitize};
@@ -364,6 +368,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     Sanitize::None
                 },
                 null_text,
+                quote_to,
                 ..Default::default()
             };
             let opts = ExportOptions {

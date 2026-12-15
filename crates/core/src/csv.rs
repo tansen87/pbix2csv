@@ -24,6 +24,11 @@ pub struct CsvOptions {
     pub sanitize: Sanitize,
     /// 空值写成什么, 默认空字段
     pub null_text: String,
+    /// 字段内的双引号换成这个字符, `None` 表示按 RFC 4180 双写(`"` → `""`).
+    ///
+    /// 给不认双写引号的下游用(某些老 BI 工具、按 `split(',')` 自己切的脚本).
+    /// 代价是不可逆: 原来就有的 `_` 和替换出来的 `_` 分不出来, 所以默认关.
+    pub quote_to: Option<char>,
 }
 
 impl Default for CsvOptions {
@@ -34,6 +39,7 @@ impl Default for CsvOptions {
             quote_all: true,
             sanitize: Sanitize::None,
             null_text: String::new(),
+            quote_to: None,
         }
     }
 }
@@ -108,36 +114,34 @@ impl<W: Write> CsvSink<W> {
 
     fn push_field(&mut self, value: &str) {
         let bytes = value.as_bytes();
+        let quote_to = self.opts.quote_to;
+        // 引号被换掉之后就不再是"需要加引号"的理由; 分隔符和换行仍然是
         let needs_quote = self.opts.quote_all
             || bytes.iter().any(|&c| {
-                c == b'"' || c == self.opts.delimiter || c == b'\r' || c == b'\n'
+                (c == b'"' && quote_to.is_none())
+                    || c == self.opts.delimiter
+                    || c == b'\r'
+                    || c == b'\n'
             });
 
-        if !needs_quote {
-            match self.opts.sanitize {
-                Sanitize::None => self.row.extend_from_slice(bytes),
-                Sanitize::Space => {
-                    for &c in bytes {
-                        self.row.push(if c == b'\r' || c == b'\n' || c == b'\t' {
-                            b' '
-                        } else {
-                            c
-                        });
-                    }
-                }
-            }
-            return;
+        if needs_quote {
+            self.row.push(b'"');
         }
 
-        self.row.push(b'"');
         let mut i = 0;
         while i < bytes.len() {
             let c = bytes[i];
             match (c, self.opts.sanitize) {
-                (b'"', _) => {
-                    self.row.push(b'"');
-                    self.row.push(b'"');
-                }
+                (b'"', _) => match quote_to {
+                    Some(rep) => {
+                        let mut buf = [0u8; 4];
+                        self.row.extend_from_slice(rep.encode_utf8(&mut buf).as_bytes());
+                    }
+                    None => {
+                        self.row.push(b'"');
+                        self.row.push(b'"');
+                    }
+                },
                 (b'\r', Sanitize::Space) => {
                     // CRLF 折成一个空格, 避免一个换行变两个空格
                     if bytes.get(i + 1) == Some(&b'\n') {
@@ -150,7 +154,10 @@ impl<W: Write> CsvSink<W> {
             }
             i += 1;
         }
-        self.row.push(b'"');
+
+        if needs_quote {
+            self.row.push(b'"');
+        }
     }
 }
 
@@ -288,6 +295,37 @@ mod tests {
         opts.sanitize = Sanitize::Space;
         let out = render(&[Some("a\"b\r\nc")], opts);
         assert_eq!(out, "\"c\"\r\n\"a\"\"b c\"\r\n");
+    }
+
+    #[test]
+    fn quote_to_replaces_instead_of_doubling() {
+        let mut opts = CsvOptions::default();
+        opts.quote_to = Some('_');
+        let out = render(&[Some("he said \"hi\"")], opts);
+        assert_eq!(out, "\"c\"\r\n\"he said _hi_\"\r\n");
+
+        // 落地的字段里不该再出现双引号, 读回来是替换后的值
+        assert!(!out.contains("\"\""));
+        assert_eq!(csv_reader(out.as_bytes())[1], vec!["he said _hi_".to_string()]);
+    }
+
+    #[test]
+    fn quote_to_in_minimal_mode_needs_no_quotes() {
+        // 引号被换掉后, 字段里没有分隔符/换行, 就不必再加引号了
+        let mut opts = CsvOptions::default();
+        opts.quote_all = false;
+        opts.quote_to = Some('_');
+        let out = render(&[Some("a\"b"), Some("x,y")], opts);
+        assert_eq!(out, "c,c\r\na_b,\"x,y\"\r\n");
+    }
+
+    #[test]
+    fn quote_to_keeps_delimiter_quoting() {
+        // 含分隔符时照样要包引号, 只是里头的引号变成了 `_`
+        let mut opts = CsvOptions::default();
+        opts.quote_to = Some('_');
+        let out = render(&[Some("a,\"b\"")], opts);
+        assert_eq!(out, "\"c\"\r\n\"a,_b_\"\r\n");
     }
 
     // 极简 CSV 解析, 只为验证"一行还是一条数据"

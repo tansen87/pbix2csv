@@ -1126,6 +1126,7 @@ impl PbixApp {
                 Sanitize::None
             },
             null_text: self.settings.null_text.clone(),
+            quote_to: None,
         };
 
         self.rows_done = 0;
