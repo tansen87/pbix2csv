@@ -65,6 +65,19 @@ struct Settings {
     /// 上次用的主题: true 暗色 / false 亮色
     #[serde(default)]
     dark: bool,
+    /// 导出文件名前缀, 默认 `p2c_`
+    #[serde(default = "default_prefix")]
+    prefix: String,
+    /// 一批导完自动打开所在文件夹
+    #[serde(default)]
+    auto_open_folder: bool,
+    /// 启动时静默查一次有没有新版本
+    #[serde(default = "default_true")]
+    auto_check_update: bool,
+}
+
+fn default_prefix() -> String {
+    "p2c_".to_string()
 }
 
 fn default_delimiter() -> String {
@@ -82,6 +95,9 @@ impl Default for Settings {
             sanitize_space: true,
             null_text: String::new(),
             dark: false,
+            prefix: default_prefix(),
+            auto_open_folder: false,
+            auto_check_update: true,
         }
     }
 }
@@ -158,6 +174,9 @@ struct Release {
 /// 只认这一个仓库的 latest release; 换仓库改这里.
 const RELEASE_API: &str =
     "https://api.github.com/repos/tansen87/pbix2csv/releases/latest";
+
+/// 设置窗口里"打开仓库"去的地址.
+const RELEASE_PAGE: &str = "https://github.com/tansen87/pbix2csv";
 
 /// 用系统自带的 curl 拉一次 latest release, 不引 HTTP 依赖.
 ///
@@ -285,6 +304,10 @@ pub struct PbixApp {
     update_checked_at: Option<Instant>,
     /// 更新卡片现在是不是开着; 用来把"刚打开"和"渲染时又报了一次 open"分开
     update_open: bool,
+    /// 设置窗口开着吗
+    settings_open: bool,
+    /// 设置里的文件名前缀输入框
+    prefix_input: Entity<InputState>,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
@@ -299,6 +322,7 @@ impl PbixApp {
         let settings = Settings::load();
         let dark = settings.dark;
         let null_text = settings.null_text.clone();
+
         let null_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("例如 NULL")
@@ -311,7 +335,24 @@ impl PbixApp {
         // 输入框自己是个实体, 敲字只会通知它; 这里订阅一次, 好让列表跟着重画
         cx.observe(&column_filter, |_, _, cx| cx.notify()).detach();
 
-        Self {
+        let prefix_now = settings.prefix.clone();
+        let prefix_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("p2c_")
+                .default_value(prefix_now)
+        });
+        // 前缀是边打边存的: 没有"保存"按钮, 关掉设置也不该丢
+        cx.observe(&prefix_input, |view, _, cx| {
+            let value = view.prefix_input.read(cx).value().to_string();
+            if view.settings.prefix != value {
+                view.settings.prefix = value;
+                view.settings.save();
+                cx.notify();
+            }
+        })
+        .detach();
+
+        let mut app = Self {
             worker: Arc::new(Worker::spawn()),
             settings,
             dark,
@@ -343,11 +384,18 @@ impl PbixApp {
             update: UpdatePhase::Idle,
             update_checked_at: None,
             update_open: false,
+            settings_open: false,
+            prefix_input,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
+        };
+        // 开了"启动时自动检查"就先静默查一次, 结果留在卡片里, 不打扰
+        if app.settings.auto_check_update {
+            app.start_update_check(cx);
         }
+        app
     }
 
     fn visible_columns(&self, table_ix: usize) -> Vec<(usize, ColumnRow)> {
@@ -468,6 +516,41 @@ impl PbixApp {
         self.settings.sanitize_space = value;
         self.settings.save();
         cx.notify();
+    }
+
+    /// 设置窗口的开关; 打开时把前缀输入框对齐到当前值.
+    fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.settings_open = open;
+        cx.notify();
+    }
+
+    fn set_auto_open_folder(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.auto_open_folder = value;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn set_auto_check_update(&mut self, value: bool, cx: &mut Context<Self>) {
+        self.settings.auto_check_update = value;
+        self.settings.save();
+        cx.notify();
+    }
+
+    /// CSV 的各项回到出厂值; 不动界面、更新那些偏好.
+    fn reset_csv_defaults(&mut self, cx: &mut Context<Self>) {
+        self.settings.quote_all = true;
+        self.settings.crlf = true;
+        self.settings.delimiter = default_delimiter();
+        self.settings.sanitize_space = true;
+        self.settings.null_text = String::new();
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn open_settings_file(&mut self) {
+        if let Some(path) = Settings::path() {
+            let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
+        }
     }
 
     /// 亮暗切换: 改全局语义色, 顺带记住选择.
@@ -703,7 +786,11 @@ impl PbixApp {
             .get(table_ix)
             .map(|t| t.name.clone())
             .unwrap_or_default();
-        let out = dir.join(format!("p2c_{}.csv", safe_file_stem(&name)));
+        let out = dir.join(format!(
+            "{}{}.csv",
+            safe_prefix(&self.settings.prefix),
+            safe_file_stem(&name)
+        ));
 
         // 同名文件先删掉: 免得旧文件比新结果长, 尾巴留在那里变成脏数据
         let _ = std::fs::remove_file(&out);
@@ -749,6 +836,12 @@ impl PbixApp {
         self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
         if count > 1 {
             self.notice = Some(format!("已导出 {count} 张表, 都在 pbix 同目录"));
+        }
+        // 一批导完就去开目录, 省一次手动找文件
+        if self.settings.auto_open_folder {
+            if let Some(dir) = self.file.as_deref().and_then(Path::parent) {
+                let _ = std::process::Command::new("explorer").arg(dir).spawn();
+            }
         }
         // 结束也留着, 用户点 × 才走
         self.toast_open = true;
@@ -1126,6 +1219,11 @@ impl Render for PbixApp {
             root = root.child(self.render_toast(cx));
         }
 
+        // 设置是居中遮罩, 盖在提示条之上
+        if self.settings_open {
+            root = root.child(self.render_settings_dialog(cx));
+        }
+
         root
     }
 }
@@ -1172,7 +1270,10 @@ impl PbixApp {
                                     .small()
                                     .text_color(muted)
                                     .icon(Icon::new(IconName::Settings))
-                                    .tooltip("设置(还没做)"),
+                                    .tooltip("设置")
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.set_settings_open(true, cx)
+                                    })),
                             )
                             .child(self.render_update_trigger(cx))
                             // 图标显示"当前是哪一档": 亮色太阳, 暗色月亮
@@ -1219,6 +1320,258 @@ impl PbixApp {
                     ),
             )
             .child(self.render_table_pane(cx))
+    }
+
+    /// 屏幕正中那一个设置窗口.
+    ///
+    /// 外观和"检查更新"卡片同一套两层壳(米色壳 + 亮面板), 只是从弹层换成了
+    /// 居中的一层遮罩; 点遮罩或右上角的 × 关掉.
+    fn render_settings_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let border = cx.theme().border;
+        let page = cx.theme().background;
+        let surface = cx.theme().popover;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let hover = cx.theme().muted;
+
+        // 两格分段: 主题只有亮暗两档
+        let theme_seg = |on_dark: bool, cx: &mut Context<Self>| {
+            let pill = |id: &'static str, label: &'static str, on: bool, dark: bool| {
+                let mut pill = div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if view.dark != dark {
+                            view.toggle_theme(cx);
+                        }
+                    }));
+                pill = if on {
+                    pill.bg(surface)
+                        .border_1()
+                        .border_color(border)
+                        .text_color(foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                } else {
+                    pill.text_color(muted)
+                        .hover(move |style| style.bg(surface.opacity(0.55)))
+                };
+                pill.child(label).into_any_element()
+            };
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(hover)
+                .child(pill("set-theme-light", "亮色", !on_dark, false))
+                .child(pill("set-theme-dark", "暗色", on_dark, true))
+        };
+
+        let row = |label: &'static str, control: AnyElement, hint: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(div().text_sm().child(label))
+                        .child(div().flex_shrink_0().child(control)),
+                )
+                .child(div().text_xs().text_color(muted).child(hint))
+        };
+
+        let close = div()
+            .id("settings-close")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(22.))
+            .h(px(22.))
+            .rounded(px(6.))
+            .text_color(muted)
+            .hover(move |style| style.bg(hover))
+            .child(Icon::new(IconName::Close).xsmall())
+            .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx)));
+
+        let card = div()
+            .w(px(400.))
+            .rounded(px(16.))
+            .border_1()
+            .border_color(border)
+            .bg(page)
+            .p(px(6.))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.18))
+                    .blur_radius(px(20.))
+                    .spread_radius(px(-4.)),
+                BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.10))
+                    .blur_radius(px(6.))
+                    .spread_radius(px(-3.)),
+            ])
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .rounded(px(11.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(surface)
+                    .px(px(16.))
+                    .py(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_sm().child("设置"))
+                            .child(close),
+                    )
+                    .child(row(
+                        "主题",
+                        theme_seg(self.dark, cx).into_any_element(),
+                        "亮暗切换只影响界面, 和导出的 CSV 无关",
+                    ))
+                    .child(row(
+                        "文件名前缀",
+                        div()
+                            .w(px(150.))
+                            .child(Input::new(&self.prefix_input).small())
+                            .into_any_element(),
+                        "导出的文件叫「前缀+表名.csv」, 写在 pbix 同目录",
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("set-auto-folder")
+                                    .checked(self.settings.auto_open_folder)
+                                    .label("一次性导完后自动打开所在文件夹")
+                                    .on_click(cx.listener(|view, value: &bool, _, cx| {
+                                        view.set_auto_open_folder(*value, cx)
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("set-auto-update")
+                                    .checked(self.settings.auto_check_update)
+                                    .label("启动时自动检查更新")
+                                    .on_click(cx.listener(|view, value: &bool, _, cx| {
+                                        view.set_auto_check_update(*value, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION"))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                Button::new("set-open-repo")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("打开仓库")
+                                                    .on_click(|_, _, cx| {
+                                                        cx.open_url(RELEASE_PAGE)
+                                                    }),
+                                            )
+                                            .child(
+                                                Button::new("set-open-settings")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("打开设置文件")
+                                                    .on_click(cx.listener(|view, _, _, _| {
+                                                        view.open_settings_file()
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("set-reset-csv")
+                                            .outline()
+                                            .small()
+                                            .label("恢复 CSV 默认")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.reset_csv_defaults(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-done")
+                                            .primary()
+                                            .small()
+                                            .label("完成")
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.set_settings_open(false, cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            );
+
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            // 背板自己收点击, 卡片在它上面, 点卡片不会关
+            .child(
+                div()
+                    .id("settings-scrim")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .bg(hsla(0., 0., 0., 0.28))
+                    .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx))),
+            )
+            .child(card)
+            .into_any_element()
     }
 
     /// 左卡片标题行的"检查更新": 点一下开卡片, 同时去查一次 GitHub 的 latest release.
@@ -2540,6 +2893,19 @@ fn bytes(value: u64) -> String {
         format!("{value} B")
     } else {
         format!("{size:.1} {}", UNITS[unit])
+    }
+}
+
+/// 前缀用户可以随便打, 这里只做两件事: 去掉文件名里不能出现的字符, 空的退回 `p2c_`.
+fn safe_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix
+        .chars()
+        .filter(|ch| !matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    if cleaned.trim().is_empty() {
+        default_prefix()
+    } else {
+        cleaned
     }
 }
 

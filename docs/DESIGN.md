@@ -948,3 +948,20 @@ DateTime 是 OLE 日序这一点, 用 `2026-01-02 03:04:05` 对应的 `46024.127
 ### 10.21 发布版不挂控制台
 
 main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`: release 的 PE 子系统是 WINDOWS_GUI, 双击不再先弹黑框; debug 仍是 CONSOLE, 本地跑还能看到 panic 和日志. 核对办法是读 PE 头 NumberOfRvaAndSizes 后面那个 Subsystem 字段(偏移 e_lfanew + 24 + 68): release = 2, debug = 3, 再枚举进程窗口类确认只有 `Zed::Window` 一类, 没有 `ConsoleWindowClass`.
+
+### 10.22 设置窗口(居中)
+
+齿轮不再是空壳: 点开是屏幕正中的一层遮罩 + 一张卡片, 外观和"检查更新"同一套两层壳(米色壳 + 亮面板, 圆角 16 / 11), 只是把弹层换成了居中的遮罩. 点遮罩或右上角 × 关闭, 卡片压在遮罩之上, 点卡片不会误关.
+
+里面四块, 都是"看一眼就懂、改完立刻生效":
+
+| 项 | 落地方式 |
+| --- | --- |
+| 主题 亮色/暗色 | 和标题栏那个太阳/月亮是同一个 `toggle_theme`, 两处分段与图标永远一致 |
+| 文件名前缀 | 默认 `p2c_`, 输入框边打边存(没有"保存"按钮); 写文件时过一遍 `safe_prefix` —— 去掉 `\ / : * ? " < > |`, 空的退回 `p2c_` |
+| 一次性导完后自动打开文件夹 | `finish_batch` 里看 `auto_open_folder`, 直接 `explorer <pbix 目录>` |
+| 启动时自动检查更新 | `new()` 末尾调一次 `start_update_check`, 静默查, 结果留在卡片里 |
+
+底部"关于"一行是版本号(`env!("CARGO_PKG_VERSION")`)加两个入口: `打开仓库`(`cx.open_url` 到 GitHub) 和 `打开设置文件`(`explorer /select, settings.json`); 右下角 `恢复 CSV 默认` 把引号/换行/分隔符/字段内换行/空值占位一次性复位, 不动界面和更新偏好.
+
+新增的三个设置字段(`prefix` / `auto_open_folder` / `auto_check_update`)都带 `serde` 默认值, 老 `settings.json` 不用迁移.
