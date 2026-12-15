@@ -19,7 +19,9 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
-            palette::apply(cx);
+            // 主题按上次的记忆铺; 必须在开窗之前, 否则第一帧会闪一下默认色
+            let dark = app::initial_dark();
+            palette::apply(cx, dark);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
@@ -41,5 +43,9 @@ fn main() {
                 cx.new(|cx| PbixApp::new(window, cx))
             })
             .detach_and_log_err(cx);
+
+            // 开窗时 gpui-kit 会按系统外观重新加载一次注册主题, 把上面那层色冲掉;
+            // 所以窗建好之后要再铺一遍, 否则选了暗色也还是亮色
+            palette::apply(cx, dark);
         });
 }

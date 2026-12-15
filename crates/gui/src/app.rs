@@ -62,6 +62,9 @@ struct Settings {
     sanitize_space: bool,
     #[serde(default)]
     null_text: String,
+    /// 上次用的主题: true 暗色 / false 亮色
+    #[serde(default)]
+    dark: bool,
 }
 
 fn default_delimiter() -> String {
@@ -78,8 +81,14 @@ impl Default for Settings {
             delimiter: default_delimiter(),
             sanitize_space: true,
             null_text: String::new(),
+            dark: false,
         }
     }
+}
+
+/// 开窗前读一次记住的主题; 主题铺早了才没有首帧闪白.
+pub fn initial_dark() -> bool {
+    Settings::load().dark
 }
 
 impl Settings {
@@ -231,6 +240,8 @@ fn is_newer(latest: &str, current: &str) -> bool {
 pub struct PbixApp {
     worker: Arc<Worker>,
     settings: Settings,
+    /// 当前主题是不是暗色; 和 `settings.dark` 同步, 但要能立刻用于渲染
+    dark: bool,
     file: Option<PathBuf>,
     tables: Vec<TableView>,
     /// 右侧栏正在看哪张表的列; 与"要导出哪些表"是两件事
@@ -284,6 +295,7 @@ impl PbixApp {
         let window_closed = cx.on_window_closed(|cx, _| cx.quit());
 
         let settings = Settings::load();
+        let dark = settings.dark;
         let null_text = settings.null_text.clone();
         let null_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -300,6 +312,7 @@ impl PbixApp {
         Self {
             worker: Arc::new(Worker::spawn()),
             settings,
+            dark,
             file: None,
             tables: Vec::new(),
             selected: None,
@@ -451,6 +464,15 @@ impl PbixApp {
         }
         self.settings.sanitize_space = value;
         self.settings.save();
+        cx.notify();
+    }
+
+    /// 亮暗切换: 改全局语义色, 顺带记住选择.
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.dark = !self.dark;
+        self.settings.dark = self.dark;
+        self.settings.save();
+        crate::palette::apply(cx, self.dark);
         cx.notify();
     }
 
@@ -1149,7 +1171,21 @@ impl PbixApp {
                                     .icon(Icon::new(IconName::Settings))
                                     .tooltip("设置(还没做)"),
                             )
-                            .child(self.render_update_trigger(cx)),
+                            .child(self.render_update_trigger(cx))
+                            // 亮暗切换: 图标显示"将要切到的那一档", 亮色时是月亮
+                            .child(
+                                Button::new("toggle-theme")
+                                    .ghost()
+                                    .small()
+                                    .text_color(muted)
+                                    .icon(Icon::new(if self.dark {
+                                        IconName::Sun
+                                    } else {
+                                        IconName::Moon
+                                    }))
+                                    .tooltip(if self.dark { "切到亮色" } else { "切到暗色" })
+                                    .on_click(cx.listener(|view, _, _, cx| view.toggle_theme(cx))),
+                            ),
                     )
                     // 空白处也能拖窗口
                     .child(

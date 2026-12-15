@@ -653,6 +653,29 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 
 **还没做**: 真正的下载、minisign 验签、安装器交接(Peek 那套 `latest.json` + NSIS). 现在只查版本并把人送到 release 页.
 
+### 10.19 主色换成墨青, 标题栏加亮暗切换
+
+原来 `primary` 是墨黑 `#2D2A24`, 在白底米色外壳里显得像"禁用"——导出、选择文件、勾选框全是一块死黑. 换成 **A 墨青**:
+
+| token | 亮色 | 暗色 |
+| --- | --- | --- |
+| `primary` | `#2B5D63` | `#35686F` |
+| `primary_hover` | `#35707A` | `#3F7C84` |
+| `primary_active` | `#1F474C` | `#2A5359` |
+| `primary_foreground` | `#FAF8F3` | `#F5F8F8` |
+
+暗色另配一套暖石墨底: `background #1B1916 / secondary #232019 / popover #26231D / muted #2E2A22 / border #3A352B / foreground #EDE6D9 / muted_foreground #9C9384 / selection #3B3527`, 砖红抬到 `#D0553F`; 亮色那套保持不变.
+
+`palette::apply(cx, dark)` 现在两件事都做, 三个坑记在这:
+
+1. **`change` 必须在 `update` 之前**: `Theme::change(mode, …)` 会加载该模式的注册主题并覆盖颜色, 顺序反了就白写(Peek 也踩过同一条);
+2. **只改字段带不动按钮**: 组件的 `Button::primary` 读的是 `theme.tokens.button_primary`, tooltip 读 `theme.tokens.popover`, 而注册主题里这些 token 是显式值, 不回落. 所以设完字段之后还要把 `tokens.{primary*, button_primary*, danger*, button_danger*, background, secondary, popover, muted, border, foreground, muted_foreground, selection}` 一起对齐, 否则出现"底色换了但按钮还是旧的墨黑";
+3. **开窗会再冲一次色**: `gpui-kit` 建窗时按系统外观重载注册主题, 所以 `main` 里在 `open_window` 之后要再 `palette::apply(cx, dark)` 一遍, 否则记住的暗色启动后仍是亮色.
+
+标题栏 `检查更新` 右边加了主题按钮(`⚙ ⟳ ☾/☀`): 图标显示"将要切到的那一档"(亮色时是月亮), tooltip 是 `切到暗色/切到亮色`, 点击走 `toggle_theme`: 改 `dark` 字段 → 存 `settings.dark` → `palette::apply` → `cx.notify()`. 启动时 `main` 先读一次 `app::initial_dark()` 铺好色再开窗, 避免第一帧闪白.
+
+**已知小问题**: 暗色下 tooltip 仍是浅底深字(读的是注册主题的 popover token, 上面的对齐没盖住它). 浅底提示在深色界面里能看清, 先留着; 真要改得在 `Theme::edit` 之后单独再写一次 token, 或者自己画 tooltip.
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)
