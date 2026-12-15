@@ -19,6 +19,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -60,11 +62,11 @@ fn default_true() -> bool {
 struct Settings {
     last_dir: Option<PathBuf>,
     include_hidden: bool,
-    /// 每个字段都加引号(true) / 只在必要时加(false)
-    #[serde(default = "default_true")]
-    quote_all: bool,
-    /// 字段内的双引号换成 `_`(true) / 按标准双写成 `""`(false)
+    /// 每个字段都加引号(true) / 只在必要时加(false); 默认只加必要的
     #[serde(default)]
+    quote_all: bool,
+    /// 字段内的双引号换成 `_`(true) / 按标准双写成 `""`(false); 默认换成下划线
+    #[serde(default = "default_true")]
     quote_to_underscore: bool,
     /// 行尾用 CRLF(true) / LF(false)
     #[serde(default = "default_true")]
@@ -114,8 +116,8 @@ impl Default for Settings {
         Self {
             last_dir: None,
             include_hidden: false,
-            quote_all: true,
-            quote_to_underscore: false,
+            quote_all: false,
+            quote_to_underscore: true,
             crlf: true,
             delimiter: default_delimiter(),
             sanitize_space: true,
@@ -128,6 +130,33 @@ impl Default for Settings {
             update_source: default_update_source(),
         }
     }
+}
+
+/// 分隔符字符串 → 下拉里的行号; 认不出的退回逗号.
+fn delimiter_index(delimiter: &str) -> usize {
+    match delimiter {
+        "|" => 1,
+        ";" => 2,
+        "^" => 3,
+        _ => 0,
+    }
+}
+
+/// 建一个只有几行的下拉状态; 这些选项都是常量, 不用搜索.
+fn select_state(
+    window: &mut Window,
+    cx: &mut Context<PbixApp>,
+    items: Vec<&'static str>,
+    index: usize,
+) -> Entity<SelectState<SearchableVec<&'static str>>> {
+    cx.new(|cx| {
+        SelectState::new(
+            SearchableVec::new(items),
+            Some(gpui_kit::component::IndexPath::default().row(index)),
+            window,
+            cx,
+        )
+    })
 }
 
 /// 今天的本地日期, 形如 `2026-12-15`.
@@ -280,6 +309,16 @@ impl UpdateSource {
         }
     }
 }
+
+/// 导出规则下拉里的文字; 符号直接写进标签, 下拉收起时也能看见用的是哪个
+const DELIMITER_LABELS: [&str; 4] = ["逗号 ,", "竖线 |", "分号 ;", "尖角号 ^"];
+const QUOTE_LABELS: [&str; 2] = ["全部字段", "仅必要"];
+const QUOTE_CHAR_LABELS: [&str; 2] = ["双写 \"\"", "下划线 _"];
+const EOL_LABELS: [&str; 2] = ["CRLF", "LF"];
+const SPACE_LABELS: [&str; 2] = ["保留原样", "换成空格"];
+
+/// 输入框和下拉框共用一个宽度, 右栏就有一列整齐的控件
+const FIELD_W: f32 = 160.;
 
 struct Release {
     version: String,
@@ -574,6 +613,12 @@ pub struct PbixApp {
     settings_nav: SettingsNav,
     /// 设置里的文件名前缀输入框
     prefix_input: Entity<InputState>,
+    /// 导出规则的五组下拉: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行
+    delimiter_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    quote_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    quote_char_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    eol_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    space_select: Entity<SelectState<SearchableVec<&'static str>>>,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
@@ -619,6 +664,38 @@ impl PbixApp {
         })
         .detach();
 
+        // 导出规则的五组下拉: 初始选中项按当前设置取, 之后靠 SelectEvent 回写
+        let delimiter_select = select_state(
+            window,
+            cx,
+            DELIMITER_LABELS.to_vec(),
+            delimiter_index(&settings.delimiter),
+        );
+        let quote_select = select_state(
+            window,
+            cx,
+            QUOTE_LABELS.to_vec(),
+            if settings.quote_all { 0 } else { 1 },
+        );
+        let quote_char_select = select_state(
+            window,
+            cx,
+            QUOTE_CHAR_LABELS.to_vec(),
+            if settings.quote_to_underscore { 1 } else { 0 },
+        );
+        let eol_select = select_state(
+            window,
+            cx,
+            EOL_LABELS.to_vec(),
+            if settings.crlf { 0 } else { 1 },
+        );
+        let space_select = select_state(
+            window,
+            cx,
+            SPACE_LABELS.to_vec(),
+            if settings.sanitize_space { 1 } else { 0 },
+        );
+
         let mut app = Self {
             worker: Arc::new(Worker::spawn()),
             settings,
@@ -654,12 +731,70 @@ impl PbixApp {
             settings_open: false,
             settings_nav: SettingsNav::Appearance,
             prefix_input,
+            delimiter_select,
+            quote_select,
+            quote_char_select,
+            eol_select,
+            space_select,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
         };
+        // 下拉选中即写回设置: 只认 Confirm(Some(..)), 收起菜单/清空不当作改动
+        cx.subscribe(
+            &app.delimiter_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    let delimiter = match *label {
+                        "竖线 |" => "|",
+                        "分号 ;" => ";",
+                        "尖角号 ^" => "^",
+                        _ => ",",
+                    };
+                    view.set_delimiter(delimiter.to_string(), cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &app.quote_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    view.set_quote_all(*label == "全部字段", cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &app.quote_char_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    view.set_quote_to_underscore(*label == "下划线 _", cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &app.eol_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    view.set_crlf(*label == "CRLF", cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &app.space_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    view.set_sanitize_space(*label == "换成空格", cx);
+                }
+            },
+        )
+        .detach();
+
         // 开了"启动时自动检查"就先静默查一次; 同一天只查一次, 别每次开窗都去烦 GitHub
         if app.settings.auto_check_update && app.settings.update_checked_on != today_stamp() {
             app.start_update_check(cx);
@@ -893,8 +1028,8 @@ impl PbixApp {
     /// 把导出的各项偏好回到出厂值(主题与更新偏好在别处, 不在这里动),
 /// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.quote_all = true;
-        self.settings.quote_to_underscore = false;
+        self.settings.quote_all = false;
+        self.settings.quote_to_underscore = true;
         self.settings.crlf = true;
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
@@ -906,6 +1041,22 @@ impl PbixApp {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prefix_input.update(cx, |state, cx| {
             state.set_value(default_prefix(), window, cx)
+        });
+        // 下拉是实体状态, 光改 settings 不会跟着动, 得把它们拨回默认那一项
+        self.delimiter_select.update(cx, |state, cx| {
+            state.set_selected_value(&DELIMITER_LABELS[0], window, cx)
+        });
+        self.quote_select.update(cx, |state, cx| {
+            state.set_selected_value(&QUOTE_LABELS[1], window, cx)
+        });
+        self.quote_char_select.update(cx, |state, cx| {
+            state.set_selected_value(&QUOTE_CHAR_LABELS[1], window, cx)
+        });
+        self.eol_select.update(cx, |state, cx| {
+            state.set_selected_value(&EOL_LABELS[0], window, cx)
+        });
+        self.space_select.update(cx, |state, cx| {
+            state.set_selected_value(&SPACE_LABELS[1], window, cx)
         });
         cx.notify();
     }
@@ -1877,8 +2028,8 @@ impl PbixApp {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .pt(px(4.))
-                        .child(div().text_sm().child(label))
+                        // 标签行按控件高度(24)排, 文字自然居中, 和右边顶边齐平
+                        .child(div().text_sm().line_height(px(24.)).child(label))
                         .child(div().text_xs().text_color(muted).child(hint)),
                 )
                 .child(
@@ -1886,17 +2037,11 @@ impl PbixApp {
                         .flex_1()
                         .min_w_0()
                         .flex()
+                        .items_center()
+                        .min_h(px(24.))
                         .justify_end()
                         .child(control),
                 )
-        };
-
-        let section = |title: &'static str| {
-            div()
-                .text_xs()
-                .text_color(muted)
-                .font_weight(FontWeight::MEDIUM)
-                .child(title)
         };
 
         let close = div()
@@ -1962,11 +2107,10 @@ impl PbixApp {
                     .gap_3()
                     // CSV 导出规则排在前面, 文件名前缀和导完动作跟在后面
                     .child(self.render_csv_rules(cx))
-                    .child(section("导出文件"))
                     .child(row(
                         "文件名前缀",
                         div()
-                            .w(px(200.))
+                            .w(px(FIELD_W))
                             .child(Input::new(&self.prefix_input).small())
                             .into_any_element(),
                         "「前缀+表名.csv」, 写在 pbix 同目录",
@@ -2675,7 +2819,7 @@ impl PbixApp {
                                         .truncate()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child("未选择文件, 点击左侧打开 .pbix 文件")
+                                        .child("未选择文件")
                                         .into_any_element()
                                 },
                             ),
@@ -2687,78 +2831,19 @@ impl PbixApp {
             .child(body)
     }
 
-    /// 设置弹窗"CSV 规则"分组: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行 / 空值占位.
+    /// 设置弹窗"CSV 格式"分组: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行 / 空值占位.
+    ///
+    /// 五组规则都是几选一, 用下拉比分段省地方; 宽度和下面的输入框对齐成一列.
     fn render_csv_rules(&self, cx: &mut Context<Self>) -> AnyElement {
+        let delimiter = self.settings.delimiter.clone();
         let quote_all = self.settings.quote_all;
         let quote_to_underscore = self.settings.quote_to_underscore;
         let crlf = self.settings.crlf;
         let sanitize_space = self.settings.sanitize_space;
-        let delimiter = self.settings.delimiter.clone();
         let null_empty = self.settings.null_text.trim().is_empty();
         let null_input = self.null_input.clone();
 
         let muted = cx.theme().muted_foreground;
-        let hover = cx.theme().muted;
-        let border = cx.theme().border;
-        let surface = cx.theme().popover;
-        let foreground = cx.theme().foreground;
-
-        // 一格选项: 选中抬成亮面, 未选只有文字, hover 浮一下
-        let pill = |id: &'static str,
-                    label: AnyElement,
-                    on: bool,
-                    action: fn(&mut PbixApp, &mut Context<PbixApp>),
-                    cx: &mut Context<Self>| {
-            let mut pill = div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .h(px(24.))
-                .px(px(10.))
-                .rounded(px(6.))
-                .text_xs()
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _, _, cx| action(view, cx)));
-            pill = if on {
-                pill.bg(surface)
-                    .border_1()
-                    .border_color(border)
-                    .text_color(foreground)
-                    .font_weight(FontWeight::MEDIUM)
-            } else {
-                pill.text_color(muted)
-                    .hover(move |style| style.bg(surface.opacity(0.55)))
-            };
-            pill.child(label).into_any_element()
-        };
-
-        // 分段控件: 一条浅槽里并排放几格, 一眼能看出"这里是几选一"
-        let group = |items: Vec<AnyElement>| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.))
-                .p(px(2.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(border)
-                .bg(hover)
-                .children(items)
-        };
-
-        let sym = |text: &'static str| {
-            div().font_family("Consolas").text_color(muted).child(text)
-        };
-        let label_two = |sym_text: &'static str, name: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(sym(sym_text))
-                .child(name)
-                .into_any_element()
-        };
 
         // 一行一项: 左边标签 + 解释, 右边控件右对齐; 窄窗口时只压右边, 不会串行
         let row = |label: &'static str, control: AnyElement, hint: &'static str| {
@@ -2773,8 +2858,8 @@ impl PbixApp {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .pt(px(4.))
-                        .child(div().text_sm().child(label))
+                        // 标签行按控件高度(24)排, 文字自然居中, 和右边顶边齐平
+                        .child(div().text_sm().line_height(px(24.)).child(label))
                         .child(div().text_xs().text_color(muted).child(hint)),
                 )
                 .child(
@@ -2782,44 +2867,25 @@ impl PbixApp {
                         .flex_1()
                         .min_w_0()
                         .flex()
+                        .items_center()
+                        .min_h(px(24.))
                         .justify_end()
                         .child(control),
                 )
         };
 
+        let dropdown = |id: &'static str,
+                        state: &Entity<SelectState<SearchableVec<&'static str>>>,
+                        label: &'static str| {
+            div()
+                .w(px(FIELD_W))
+                .child(Select::new(state).id(id).small().accessibility_label(label))
+                .into_any_element()
+        };
+
         let delimiter_row = row(
             "分隔符",
-            group(vec![
-                pill(
-                    "seg-delim-comma",
-                    label_two(",", "逗号"),
-                    delimiter == ",",
-                    |app, cx| app.set_delimiter(",".into(), cx),
-                    cx,
-                ),
-                pill(
-                    "seg-delim-pipe",
-                    label_two("|", "竖线"),
-                    delimiter == "|",
-                    |app, cx| app.set_delimiter("|".into(), cx),
-                    cx,
-                ),
-                pill(
-                    "seg-delim-semicolon",
-                    label_two(";", "分号"),
-                    delimiter == ";",
-                    |app, cx| app.set_delimiter(";".into(), cx),
-                    cx,
-                ),
-                pill(
-                    "seg-delim-caret",
-                    label_two("^", "尖角号"),
-                    delimiter == "^",
-                    |app, cx| app.set_delimiter("^".into(), cx),
-                    cx,
-                ),
-            ])
-            .into_any_element(),
+            dropdown("sel-delimiter", &self.delimiter_select, "分隔符"),
             match delimiter.as_str() {
                 "|" => "字段之间用竖线隔开",
                 ";" => "字段之间用分号隔开",
@@ -2830,15 +2896,7 @@ impl PbixApp {
 
         let quote_row = row(
             "引号",
-            group(vec![
-                pill("seg-quote-all", "全部字段".into_any_element(), quote_all, |app, cx| {
-                    app.set_quote_all(true, cx)
-                }, cx),
-                pill("seg-quote-min", "仅必要".into_any_element(), !quote_all, |app, cx| {
-                    app.set_quote_all(false, cx)
-                }, cx),
-            ])
-            .into_any_element(),
+            dropdown("sel-quote", &self.quote_select, "引号"),
             if quote_all {
                 "每个字段都套双引号"
             } else {
@@ -2848,23 +2906,7 @@ impl PbixApp {
 
         let quote_char_row = row(
             "引号字符",
-            group(vec![
-                pill(
-                    "seg-quote-char-double",
-                    label_two("\"\"", "双写"),
-                    !quote_to_underscore,
-                    |app, cx| app.set_quote_to_underscore(false, cx),
-                    cx,
-                ),
-                pill(
-                    "seg-quote-char-underscore",
-                    label_two("_", "下划线"),
-                    quote_to_underscore,
-                    |app, cx| app.set_quote_to_underscore(true, cx),
-                    cx,
-                ),
-            ])
-            .into_any_element(),
+            dropdown("sel-quote-char", &self.quote_char_select, "引号字符"),
             if quote_to_underscore {
                 "字段内双引号换成下划线"
             } else {
@@ -2874,15 +2916,7 @@ impl PbixApp {
 
         let eol_row = row(
             "换行",
-            group(vec![
-                pill("seg-eol-crlf", "CRLF".into_any_element(), crlf, |app, cx| {
-                    app.set_crlf(true, cx)
-                }, cx),
-                pill("seg-eol-lf", "LF".into_any_element(), !crlf, |app, cx| {
-                    app.set_crlf(false, cx)
-                }, cx),
-            ])
-            .into_any_element(),
+            dropdown("sel-eol", &self.eol_select, "换行"),
             if crlf {
                 "每行以 CRLF 结尾"
             } else {
@@ -2892,23 +2926,7 @@ impl PbixApp {
 
         let sanitize_row = row(
             "字段内换行",
-            group(vec![
-                pill(
-                    "seg-keep-breaks",
-                    "保留原样".into_any_element(),
-                    !sanitize_space,
-                    |app, cx| app.set_sanitize_space(false, cx),
-                    cx,
-                ),
-                pill(
-                    "seg-space-breaks",
-                    "换成空格".into_any_element(),
-                    sanitize_space,
-                    |app, cx| app.set_sanitize_space(true, cx),
-                    cx,
-                ),
-            ])
-            .into_any_element(),
+            dropdown("sel-space", &self.space_select, "字段内换行"),
             if sanitize_space {
                 "CR、LF、TAB 换成空格"
             } else {
@@ -2919,7 +2937,7 @@ impl PbixApp {
         let null_row = row(
             "空值占位",
             div()
-                .w(px(200.))
+                .w(px(FIELD_W))
                 .child(Input::new(&null_input).small())
                 .into_any_element(),
             if null_empty {
@@ -2933,13 +2951,6 @@ impl PbixApp {
             .flex()
             .flex_col()
             .gap_3()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("CSV 格式"),
-            )
             .child(delimiter_row)
             .child(quote_row)
             .child(quote_char_row)
@@ -2948,7 +2959,6 @@ impl PbixApp {
             .child(null_row)
             .into_any_element()
     }
-
 
     fn render_window_buttons(
         &self,
