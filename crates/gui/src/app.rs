@@ -2958,7 +2958,7 @@ impl PbixApp {
                     .child(
                         Scrollbar::vertical(&self.table_scroll)
                             .id("table-scrollbar")
-                            .mode(ScrollbarMode::Always)
+                            .mode(ScrollbarMode::Scrolling)
                             .styles(|styles| {
                                 styles
                                     .track(|track| track.bg(surface).border_color(surface))
@@ -3164,7 +3164,7 @@ impl PbixApp {
                     .child(
                         Scrollbar::vertical(&self.column_scroll)
                             .id("column-scrollbar")
-                            .mode(ScrollbarMode::Always)
+                            .mode(ScrollbarMode::Scrolling)
                             .styles(|styles| {
                                 styles
                                     .track(|track| track.bg(surface).border_color(surface))
