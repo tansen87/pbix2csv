@@ -34,6 +34,13 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            // 动画一律开, 不看系统的"动画效果"开关.
+            // gpui-base 在 init 时会读 SPI_GETCLIENTAREAANIMATION, 关了就静音所有过渡:
+            // 建流时的进度条会静止成一段, 看起来像卡死.宁可动, 也不要让人以为没反应.
+            gpui_kit::base::set_reduce_motion_preference(
+                gpui_kit::base::ReduceMotionPreference::Allow,
+                cx,
+            );
             // 主题按上次的记忆铺; 必须在开窗之前, 否则第一帧会闪一下默认色
             let dark = app::initial_dark();
             palette::apply(cx, dark);
