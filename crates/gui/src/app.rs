@@ -167,6 +167,8 @@ pub struct PbixApp {
     cancel_requested: bool,
     polling: bool,
     null_input: Entity<InputState>,
+    /// 列清单上方的搜索框; 只过滤显示, 不改勾选
+    column_filter: Entity<InputState>,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
@@ -187,6 +189,10 @@ impl PbixApp {
         });
 
         let stopwatch = cx.new(|_| Stopwatch::new());
+
+        let column_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名"));
+        // 输入框自己是个实体, 敲字只会通知它; 这里订阅一次, 好让列表跟着重画
+        cx.observe(&column_filter, |_, _, cx| cx.notify()).detach();
 
         Self {
             worker: Arc::new(Worker::spawn()),
@@ -215,6 +221,7 @@ impl PbixApp {
             cancel_requested: false,
             polling: false,
             null_input,
+            column_filter,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
@@ -1606,8 +1613,11 @@ impl PbixApp {
                 .rounded(cx.theme().radius)
                 .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().muted))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, window, cx| {
                     view.selected = Some(ix);
+                    // 换表就把搜索清掉, 不然新表看起来像"少了一大半列"
+                    view.column_filter
+                        .update(cx, |state, cx| state.set_value("", window, cx));
                     cx.notify();
                 }))
                 .child(
@@ -1706,10 +1716,22 @@ impl PbixApp {
         let surface = cx.theme().secondary;
 
         let table_ix = self.selected;
-        let visible = table_ix.map(|ix| self.visible_columns(ix)).unwrap_or_default();
-        let total = visible.len();
+        let visible_all = table_ix.map(|ix| self.visible_columns(ix)).unwrap_or_default();
+        let total = visible_all.len();
         let picked = self.selected_column_count();
         let can_toggle = self.stage != Stage::Exporting;
+
+        // 列多的时候按名字找很费眼, 搜索只过滤显示, 勾选状态还是按真实列号记
+        let query = self.column_filter.read(cx).value().trim().to_lowercase();
+        let visible: Vec<(usize, ColumnRow)> = if query.is_empty() {
+            visible_all
+        } else {
+            visible_all
+                .into_iter()
+                .filter(|(_, c)| c.name.to_lowercase().contains(&query))
+                .collect()
+        };
+        let filtering = !query.is_empty();
 
         let mut header = div()
             .flex()
@@ -1724,6 +1746,16 @@ impl PbixApp {
                     .text_color(muted)
                     .child(format!("已选 {picked} / {total}")),
             );
+
+        // 过滤时补一个"匹配多少条", 否则看不出来列表被筛过
+        if filtering {
+            header = header.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(format!("匹配 {}", visible.len())),
+            );
+        }
 
         // 表没勾时列清单照样能看能改, 但要说清楚它这次不导出
         let excluded = table_ix
@@ -1818,13 +1850,18 @@ impl PbixApp {
         }
 
         if visible.is_empty() {
+            let text = if filtering {
+                "没有匹配的列"
+            } else {
+                "选中一张表后在这里挑列"
+            };
             rows = rows.child(
                 div()
                     .px_6()
                     .py_2()
                     .text_sm()
                     .text_color(muted)
-                    .child("选中一张表后在这里挑列"),
+                    .child(text),
             );
         }
 
@@ -1835,6 +1872,17 @@ impl PbixApp {
             .min_w_0()
             .rounded(radius)
             .child(header)
+            // 搜索框只在选了表之后出现, 还没选表时没什么可搜的
+            .children(if table_ix.is_some() {
+                Some(
+                    div()
+                        .px_6()
+                        .pb_2()
+                        .child(Input::new(&self.column_filter).small()),
+                )
+            } else {
+                None
+            })
             .child(
                 div()
                     .relative()
