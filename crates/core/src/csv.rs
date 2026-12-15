@@ -199,6 +199,16 @@ mod tests {
     }
 
     #[test]
+    fn 自定义分隔符() {
+        // 换成 `;` 后, 逗号就是普通字符; 而字段里出现 `;` 时才需要引号
+        let mut opts = CsvOptions::default();
+        opts.delimiter = b';';
+        opts.quote_all = false;
+        let out = render(&[Some("a,b"), Some("c;d")], opts);
+        assert_eq!(out, "c;c\r\na,b;\"c;d\"\r\n");
+    }
+
+    #[test]
     fn sanitize_把控制字符换成空格() {
         let mut opts = CsvOptions::default();
         opts.sanitize = Sanitize::Space;

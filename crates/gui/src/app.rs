@@ -18,12 +18,11 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
-use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
-use pbix2csv_core::csv::CsvOptions;
+use pbix2csv_core::csv::{CsvOptions, Sanitize};
 use serde::{Deserialize, Serialize};
 
 use crate::worker::{Command, Event, ExportSummary, TableView, Worker};
@@ -55,8 +54,18 @@ struct Settings {
     /// 行尾用 CRLF(true) / LF(false)
     #[serde(default = "default_true")]
     crlf: bool,
+    /// 字段之间用什么隔开: `,` / `|` / `;`
+    #[serde(default = "default_delimiter")]
+    delimiter: String,
+    /// 字段里的 CR / LF / TAB 换成空格; 只认行的下游工具靠这一项防错行
+    #[serde(default = "default_true")]
+    sanitize_space: bool,
     #[serde(default)]
     null_text: String,
+}
+
+fn default_delimiter() -> String {
+    ",".to_string()
 }
 
 impl Default for Settings {
@@ -66,12 +75,30 @@ impl Default for Settings {
             include_hidden: false,
             quote_all: true,
             crlf: true,
+            delimiter: default_delimiter(),
+            sanitize_space: true,
             null_text: String::new(),
         }
     }
 }
 
 impl Settings {
+    /// 设置文件是手改得了的, 认不出的值退回逗号, 别把导出搞崩.
+    fn delimiter_byte(&self) -> u8 {
+        match self.delimiter.as_str() {
+            "|" => b'|',
+            ";" => b';',
+            _ => b',',
+        }
+    }
+
+    fn delimiter_name(&self) -> &'static str {
+        match self.delimiter_byte() {
+            b'|' => "竖线",
+            b';' => "分号",
+            _ => "逗号",
+        }
+    }
     fn path() -> Option<PathBuf> {
         std::env::var_os("APPDATA")
             .map(|dir| PathBuf::from(dir).join("pbix2csv").join("settings.json"))
@@ -295,6 +322,24 @@ impl PbixApp {
         cx.notify();
     }
 
+    fn set_delimiter(&mut self, value: String, cx: &mut Context<Self>) {
+        if self.settings.delimiter == value {
+            return;
+        }
+        self.settings.delimiter = value;
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn set_sanitize_space(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.settings.sanitize_space == value {
+            return;
+        }
+        self.settings.sanitize_space = value;
+        self.settings.save();
+        cx.notify();
+    }
+
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -486,10 +531,15 @@ impl PbixApp {
 
         let columns = self.columns_of(table_ix);
         let csv = CsvOptions {
+            delimiter: self.settings.delimiter_byte(),
             quote_all: self.settings.quote_all,
             crlf: self.settings.crlf,
+            sanitize: if self.settings.sanitize_space {
+                Sanitize::Space
+            } else {
+                Sanitize::None
+            },
             null_text: self.settings.null_text.clone(),
-            ..Default::default()
         };
 
         self.rows_done = 0;
@@ -834,46 +884,6 @@ impl Render for Stopwatch {
     }
 }
 
-/// 浮层里的一档选择: 单选点 + 名称 + 一句人话解释.
-///
-/// 解释是必须的 —— 只有"全部 / 仅必要"两个词, 用户不知道它影响的是引号.
-fn option_row(
-    id: &'static str,
-    title: &'static str,
-    hint: &'static str,
-    checked: bool,
-    value: bool,
-    apply: fn(&mut PbixApp, bool, &mut Context<PbixApp>),
-    weak: WeakEntity<PbixApp>,
-    muted: Hsla,
-    hover: Hsla,
-) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap_2()
-        .p_2()
-        .rounded_md()
-        .hover(move |style| style.bg(hover))
-        .child(
-            Radio::new(id).checked(checked).on_click(move |_, _, cx| {
-                if let Some(app) = weak.upgrade() {
-                    let _ = app.update(cx, |app, cx| apply(app, value, cx));
-                }
-            }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_sm().child(title))
-                .child(div().text_xs().text_color(muted).child(hint)),
-        )
-}
-
 /// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时.
 fn format_uptime(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
@@ -984,7 +994,7 @@ impl PbixApp {
                     .child(
                         Button::new("choose-file")
                             .ghost()
-                            .xsmall()
+                            .small()
                             .text_color(cx.theme().muted_foreground)
                             .icon(Icon::new(IconName::FolderOpen))
                             .tooltip("打开 .pbix")
@@ -1109,13 +1119,15 @@ impl PbixApp {
             .child(body)
     }
 
-    /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`.
+    /// 标题行右侧那一个按钮, 把当前设置说成人话: `逗号 · 全部引号 · CRLF`.
     ///
-    /// 点开是三项带解释的选择, 因为 `引号 全部` 这种写法看不出它是个开关,
-    /// 也看不出另一档是什么.
+    /// 点开是五组选择, 每组左标签右分段、解释挂在下面; 关掉 `appearance` 自己画外壳,
+    /// 因为组件自带的那层只有一块面板, 套不出提示条那种"米色壳 + 亮面板"的两层.
     fn render_export_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let quote_all = self.settings.quote_all;
         let crlf = self.settings.crlf;
+        let sanitize_space = self.settings.sanitize_space;
+        let delimiter = self.settings.delimiter.clone();
         let null_input = self.null_input.clone();
         let weak = cx.entity().downgrade();
         let summary = self.csv_summary();
@@ -1123,6 +1135,7 @@ impl PbixApp {
         Popover::new("export-settings")
             .anchor(Anchor::TopRight)
             .offset(px(6.))
+            .appearance(false)
             .trigger(
                 Button::new("export-settings-trigger")
                     .ghost()
@@ -1132,89 +1145,263 @@ impl PbixApp {
             )
             .content(move |_, _, cx| {
                 let muted = cx.theme().muted_foreground;
-                let hover = cx.theme().muted.opacity(0.5);
+                let hover = cx.theme().muted;
+                let border = cx.theme().border;
+                let page = cx.theme().background;
+                let surface = cx.theme().popover;
+                let foreground = cx.theme().foreground;
 
-                let section = |title: &'static str| {
-                    div().text_xs().text_color(muted).child(title)
+                // 一格选项: 选中的抬成亮面, 未选的只有文字, hover 时浮一下
+                let pill = |id: &'static str,
+                            label: AnyElement,
+                            on: bool,
+                            action: fn(&mut PbixApp, &mut Context<PbixApp>)| {
+                    let weak = weak.clone();
+                    let mut pill = div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                let _ = app.update(cx, |app, cx| action(app, cx));
+                            }
+                        });
+
+                    pill = if on {
+                        pill.bg(surface)
+                            .border_1()
+                            .border_color(border)
+                            .text_color(foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    } else {
+                        pill.text_color(muted)
+                            .hover(move |style| style.bg(surface.opacity(0.55)))
+                    };
+                    pill.child(label).into_any_element()
                 };
 
+                // 分段控件: 一条浅槽里并排放几格, 一眼能看出"这里是几选一"
+                let group = |items: Vec<AnyElement>| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .p(px(2.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(hover)
+                        .children(items)
+                };
+
+                let sym = |text: &'static str| {
+                    div()
+                        .font_family("Consolas")
+                        .text_color(muted)
+                        .child(text)
+                };
+
+                let label_two = |sym_text: &'static str, name: &'static str| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(sym(sym_text))
+                        .child(name)
+                        .into_any_element()
+                };
+
+                // 一行设置: 左边标签定宽, 右边控件 + 一句解释
+                let row = |label: &'static str, control: AnyElement, hint: &'static str| {
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(66.))
+                                .flex_shrink_0()
+                                .pt(px(6.))
+                                .text_xs()
+                                .text_color(muted)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                // 控件按内容宽, 别被这列拉满整行
+                                .child(div().flex().child(control))
+                                .child(div().text_xs().text_color(muted).child(hint)),
+                        )
+                };
+
+                let delimiter_row = row(
+                    "分隔符",
+                    group(vec![
+                        pill(
+                            "seg-delim-comma",
+                            label_two(",", "逗号"),
+                            delimiter == ",",
+                            |app, cx| app.set_delimiter(",".into(), cx),
+                        ),
+                        pill(
+                            "seg-delim-pipe",
+                            label_two("|", "竖线"),
+                            delimiter == "|",
+                            |app, cx| app.set_delimiter("|".into(), cx),
+                        ),
+                        pill(
+                            "seg-delim-semicolon",
+                            label_two(";", "分号"),
+                            delimiter == ";",
+                            |app, cx| app.set_delimiter(";".into(), cx),
+                        ),
+                    ])
+                    .into_any_element(),
+                    "字段之间用这个字符隔开；字段里出现同一字符时由引号保护，不会错行",
+                );
+
+                let quote_row = row(
+                    "引号",
+                    group(vec![
+                        pill("seg-quote-all", "全部字段".into_any_element(), quote_all, |app, cx| {
+                            app.set_quote_all(true, cx)
+                        }),
+                        pill("seg-quote-min", "仅必要".into_any_element(), !quote_all, |app, cx| {
+                            app.set_quote_all(false, cx)
+                        }),
+                    ])
+                    .into_any_element(),
+                    "仅必要时只给含分隔符、换行或引号的字段套引号，文件更小",
+                );
+
+                let eol_row = row(
+                    "换行",
+                    group(vec![
+                        pill("seg-eol-crlf", "CRLF".into_any_element(), crlf, |app, cx| {
+                            app.set_crlf(true, cx)
+                        }),
+                        pill("seg-eol-lf", "LF".into_any_element(), !crlf, |app, cx| {
+                            app.set_crlf(false, cx)
+                        }),
+                    ])
+                    .into_any_element(),
+                    "Windows 的默认换行；LF 是 Unix 换行",
+                );
+
+                let sanitize_row = row(
+                    "字段内换行",
+                    group(vec![
+                        pill(
+                            "seg-keep-breaks",
+                            "保留原样".into_any_element(),
+                            !sanitize_space,
+                            |app, cx| app.set_sanitize_space(false, cx),
+                        ),
+                        pill(
+                            "seg-space-breaks",
+                            "换成空格".into_any_element(),
+                            sanitize_space,
+                            |app, cx| app.set_sanitize_space(true, cx),
+                        ),
+                    ])
+                    .into_any_element(),
+                    "字段里的 CR、LF、TAB 换成空格，只认行的下游工具就不会错行",
+                );
+
+                let null_row = row(
+                    "空值占位",
+                    div()
+                        .w_full()
+                        .child(Input::new(&null_input).small())
+                        .into_any_element(),
+                    "空白单元格写成这段文字，留空就什么都不写",
+                );
+
+                let now = format!(
+                    "当前：{} · {} · {} · {}",
+                    if delimiter == "|" {
+                        "竖线"
+                    } else if delimiter == ";" {
+                        "分号"
+                    } else {
+                        "逗号"
+                    },
+                    if quote_all { "全部引号" } else { "仅必要引号" },
+                    if crlf { "CRLF" } else { "LF" },
+                    if sanitize_space {
+                        "字段内换行换空格"
+                    } else {
+                        "字段内换行保留"
+                    },
+                );
+
+                // 外层: 比面板深一档的米色, 充当"边框那一圈"; 阴影挂这层, 两层一起投
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .p_4()
-                    .w(px(336.))
-                    .child(div().text_sm().child("CSV 写出方式"))
+                    .w(px(472.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(page)
+                    .p(px(6.))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
+                            .blur_radius(px(8.))
+                            .spread_radius(px(-3.)),
+                        BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
+                            .blur_radius(px(3.))
+                            .spread_radius(px(-3.)),
+                    ])
+                    // 内层: 内容面板, 圆角跟着缩一档
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(section("引号"))
-                            .child(option_row(
-                                "opt-quote-all",
-                                "全部字段",
-                                "每个字段都套引号, 最保险",
-                                quote_all,
-                                true,
-                                PbixApp::set_quote_all,
-                                weak.clone(),
-                                muted,
-                                hover,
-                            ))
-                            .child(option_row(
-                                "opt-quote-min",
-                                "仅必要",
-                                "含逗号、换行、引号的字段才套, 文件更小",
-                                !quote_all,
-                                false,
-                                PbixApp::set_quote_all,
-                                weak.clone(),
-                                muted,
-                                hover,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(section("换行"))
-                            .child(option_row(
-                                "opt-eol-crlf",
-                                "CRLF",
-                                "Windows 的默认换行",
-                                crlf,
-                                true,
-                                PbixApp::set_crlf,
-                                weak.clone(),
-                                muted,
-                                hover,
-                            ))
-                            .child(option_row(
-                                "opt-eol-lf",
-                                "LF",
-                                "Unix 换行",
-                                !crlf,
-                                false,
-                                PbixApp::set_crlf,
-                                weak.clone(),
-                                muted,
-                                hover,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(section("空值占位"))
-                            .child(div().w_full().child(Input::new(&null_input).small()))
+                            .gap_3()
+                            .rounded(px(11.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface)
+                            .px(px(14.))
+                            .py(px(12.))
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("空白单元格写成这段文字, 留空就什么都不写"),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(div().text_sm().child("CSV 怎么写出来"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("p2c_表名.csv · UTF-8 无 BOM"),
+                                    ),
+                            )
+                            .child(delimiter_row)
+                            .child(quote_row)
+                            .child(eol_row)
+                            .child(sanitize_row)
+                            .child(null_row)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .pt_3()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .child(div().text_xs().text_color(muted).child(now))
+                                    .child(div().text_xs().text_color(muted).child("Esc 关闭")),
                             ),
                     )
             })
@@ -1222,6 +1409,7 @@ impl PbixApp {
 
     fn csv_summary(&self) -> String {
         let mut parts = vec![
+            self.settings.delimiter_name().to_string(),
             if self.settings.quote_all {
                 "全部引号"
             } else {
