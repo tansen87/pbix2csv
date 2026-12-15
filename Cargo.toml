@@ -6,7 +6,7 @@ default-members = ["crates/core", "crates/cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
@@ -14,8 +14,8 @@ pbix2csv-core = { path = "crates/core" }
 pbix2csv-xpress9 = { path = "crates/xpress9" }
 pbix2csv-xmhuffman = { path = "crates/xmhuffman" }
 thiserror = "2"
-zip = "2"
-quick-xml = "0.37"
-rusqlite = { version = "0.32", features = ["bundled"] }
+zip = "9.9.0"
+quick-xml = "0.42.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }

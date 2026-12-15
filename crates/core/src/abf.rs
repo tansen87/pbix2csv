@@ -282,7 +282,7 @@ fn parse_xml(src: &str) -> Result<Node> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                let name = e.name().as_ref().to_string();
                 stack.push(Node {
                     name,
                     text: String::new(),
@@ -290,7 +290,8 @@ fn parse_xml(src: &str) -> Result<Node> {
                 });
             }
             Ok(Event::Text(t)) => {
-                if let Ok(s) = t.unescape() {
+                // quick-xml 0.42 起 BytesText 不再自带 unescape, 交给 escape 模块
+                if let Ok(s) = quick_xml::escape::unescape(&t.into_inner()) {
                     if let Some(top) = stack.last_mut() {
                         top.text.push_str(&s);
                     }
@@ -298,7 +299,7 @@ fn parse_xml(src: &str) -> Result<Node> {
             }
             Ok(Event::CData(t)) => {
                 if let Some(top) = stack.last_mut() {
-                    top.text.push_str(&String::from_utf8_lossy(&t));
+                    top.text.push_str(&t.into_inner());
                 }
             }
             Ok(Event::End(_)) => {

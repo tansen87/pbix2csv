@@ -104,7 +104,8 @@ pub fn list_entries(path: &Path) -> Result<Vec<EntryInfo>> {
     for i in 0..archive.len() {
         let entry = archive.by_index(i)?;
         out.push(EntryInfo {
-            name: entry.name().to_string(),
+            // zip 9 起 name() 会返回 Result, 因为非 UTF-8 文件名要报错
+            name: entry.name()?.to_string(),
             size: entry.size(),
             compressed: entry.compressed_size(),
         });
