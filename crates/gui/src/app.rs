@@ -2784,25 +2784,16 @@ impl PbixApp {
     }
 
     fn csv_summary(&self) -> String {
-        // 引号字符并进引号那一项: 单独再加一个 `· 引号→_`, 窄窗时正好被挤掉,
-        // 看起来就像没生效一样
-        let quote = format!(
-            "{}{}",
+        // 标题行这颗按钮只说"怎么切字段、怎么换行"这几件粗粒度的事;
+        // 引号字符、空值占位这类细节留在浮层里, 不往按钮上叠字.
+        let mut parts = vec![
+            self.settings.delimiter_name().to_string(),
             if self.settings.quote_all {
                 "全部引号"
             } else {
                 "仅必要引号"
-            },
-            if self.settings.quote_to_underscore {
-                "→_"
-            } else {
-                ""
             }
-        );
-
-        let mut parts = vec![
-            self.settings.delimiter_name().to_string(),
-            quote,
+            .to_string(),
             if self.settings.crlf { "CRLF" } else { "LF" }.to_string(),
         ];
 
