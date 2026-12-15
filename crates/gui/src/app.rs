@@ -3068,13 +3068,17 @@ impl PbixApp {
                 .unwrap_or(false);
             let tix = table_ix.unwrap_or(0);
 
+            // 悬停底色不顶到卡片边: 左右各留 8px, 和左侧表列表一样; 内边距从 24 减到 16,
+            // 加上外边距正好还是 24, 文字仍然和表头对齐
             let row = div()
                 .id(("column-row", col_ix))
                 .flex()
                 .items_center()
                 .gap_3()
                 .h_8()
-                .px_6()
+                .mx_2()
+                .px_4()
+                .rounded(radius)
                 .hover(|style| style.bg(cx.theme().muted))
                 .child(
                     Checkbox::new(("column-check", col_ix))
