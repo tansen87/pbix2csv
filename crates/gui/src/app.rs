@@ -129,6 +129,105 @@ impl Settings {
     }
 }
 
+/// 更新检查只做"查一下到哪个版本了"; 下载与安装还没接.
+#[derive(Clone)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    Latest { version: String },
+    Available { version: String, url: String },
+    /// GitHub 上还没有任何 release
+    NoRelease,
+    Failed { message: String },
+}
+
+struct Release {
+    version: String,
+    url: String,
+}
+
+/// 只认这一个仓库的 latest release; 换仓库改这里.
+const RELEASE_API: &str =
+    "https://api.github.com/repos/tansen87/pbix2csv/releases/latest";
+
+/// 用系统自带的 curl 拉一次 latest release, 不引 HTTP 依赖.
+///
+/// 返回 `Ok(None)` 表示"仓库还没发过版本"(HTTP 404), 和"检查失败"要分开说.
+fn fetch_latest_release() -> Result<Option<Release>, String> {
+    let output = std::process::Command::new("curl")
+        .args([
+            "-sS",
+            "-m",
+            "15",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-A",
+            "pbix2csv",
+            "-w",
+            "\n%{http_code}",
+            RELEASE_API,
+        ])
+        .output()
+        .map_err(|err| format!("调不动 curl: {err}"))?;
+
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    let (body, code) = match text.rsplit_once('\n') {
+        Some((body, code)) => (body, code.trim()),
+        None => (text.as_str(), ""),
+    };
+
+    match code {
+        "200" => {
+            let json: serde_json::Value =
+                serde_json::from_str(body).map_err(|err| format!("返回的不是 JSON: {err}"))?;
+            let version = json
+                .get("tag_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let url = json
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            if version.is_empty() {
+                return Err("返回里没有 tag_name".to_string());
+            }
+            Ok(Some(Release { version, url }))
+        }
+        "404" => Ok(None),
+        "" => Err("没有拿到响应".to_string()),
+        other => Err(format!("HTTP {other}")),
+    }
+}
+
+fn version_parts(text: &str) -> Vec<u32> {
+    text.trim()
+        .trim_start_matches(['v', 'V'])
+        .split('.')
+        .map(|part| {
+            part.chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0)
+        })
+        .collect()
+}
+
+/// `latest` 比 `current` 新才回去 True; 解析不出来的部分当 0.
+fn is_newer(latest: &str, current: &str) -> bool {
+    let (a, b) = (version_parts(latest), version_parts(current));
+    for ix in 0..a.len().max(b.len()) {
+        let left = a.get(ix).copied().unwrap_or(0);
+        let right = b.get(ix).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
 pub struct PbixApp {
     worker: Arc<Worker>,
     settings: Settings,
@@ -169,6 +268,10 @@ pub struct PbixApp {
     null_input: Entity<InputState>,
     /// 列清单上方的搜索框; 只过滤显示, 不改勾选
     column_filter: Entity<InputState>,
+    /// 检查更新的阶段; 只有点开那张卡片才会去查
+    update: UpdatePhase,
+    /// 上次查完的时刻, 用来显示"x 秒前"
+    update_checked_at: Option<Instant>,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
@@ -222,6 +325,8 @@ impl PbixApp {
             polling: false,
             null_input,
             column_filter,
+            update: UpdatePhase::Idle,
+            update_checked_at: None,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
@@ -346,6 +451,46 @@ impl PbixApp {
         }
         self.settings.sanitize_space = value;
         self.settings.save();
+        cx.notify();
+    }
+
+    /// 点开"检查更新"时才去查一次; 网络在后台跑, 界面立刻进 `Checking`.
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, UpdatePhase::Checking) {
+            return;
+        }
+        self.update = UpdatePhase::Checking;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async { fetch_latest_release() }).await;
+            let _ = this.update(cx, |app, cx| app.finish_update_check(result, cx));
+        })
+        .detach();
+    }
+
+    fn finish_update_check(
+        &mut self,
+        result: Result<Option<Release>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_checked_at = Some(Instant::now());
+        self.update = match result {
+            Ok(Some(release)) => {
+                if is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
+                    UpdatePhase::Available {
+                        version: release.version,
+                        url: release.url,
+                    }
+                } else {
+                    UpdatePhase::Latest {
+                        version: release.version,
+                    }
+                }
+            }
+            Ok(None) => UpdatePhase::NoRelease,
+            Err(message) => UpdatePhase::Failed { message },
+        };
         cx.notify();
     }
 
@@ -893,17 +1038,31 @@ impl Render for Stopwatch {
     }
 }
 
+/// 高频为 0 的字段不写: 只给"上次检查"这种一句话用的相对时间.
+fn format_ago(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs < 5 {
+        "刚刚".to_string()
+    } else if secs < 60 {
+        format!("{secs} 秒前")
+    } else if secs < 3600 {
+        format!("{} 分前", secs / 60)
+    } else {
+        format!("{} 小时前", secs / 3600)
+    }
+}
+
 /// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时.
 fn format_uptime(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
     let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
 
     if hours > 0 {
-        format!("{hours}时{minutes}分{seconds}秒")
+        format!("{hours} 时 {minutes} 分 {seconds} 秒")
     } else if minutes > 0 {
-        format!("{minutes}分{seconds}秒")
+        format!("{minutes} 分 {seconds} 秒")
     } else {
-        format!("{seconds}秒")
+        format!("{seconds} 秒")
     }
 }
 
@@ -952,6 +1111,7 @@ impl PbixApp {
         let surface = cx.theme().secondary;
         let border = cx.theme().border;
         let radius = cx.theme().radius_lg;
+        let muted = cx.theme().muted_foreground;
 
         let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
 
@@ -971,17 +1131,25 @@ impl PbixApp {
                     .items_center()
                     .gap_2()
                     .h_10()
-                    .pl_4()
+                    .pl_2()
                     .pr_2()
-                    // 字标也算拖拽区: 顶栏这么窄, 能按住拖的地方越多越顺手
+                    // 原来这里是 `pbix2csv` 字标, 换成一排窗口级动作:
+                    // 设置(先占位) + 检查更新; 拖窗口交给右边的空白区
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .gap(px(2.))
                             .h_full()
-                            .text_sm()
-                            .window_control_area(WindowControlArea::Drag)
-                            .child("pbix2csv"),
+                            .child(
+                                Button::new("open-settings")
+                                    .ghost()
+                                    .small()
+                                    .text_color(muted)
+                                    .icon(Icon::new(IconName::Settings))
+                                    .tooltip("设置(还没做)"),
+                            )
+                            .child(self.render_update_trigger(cx)),
                     )
                     // 空白处也能拖窗口
                     .child(
@@ -1012,6 +1180,208 @@ impl PbixApp {
                     ),
             )
             .child(self.render_table_pane(cx))
+    }
+
+    /// 左卡片标题行的"检查更新": 点一下开卡片, 同时去查一次 GitHub 的 latest release.
+    ///
+    /// 阶段全在卡片里说清楚(检查中 / 已是最新 / 有新版本 / 没发过版本 / 失败),
+    /// 和 Peek 的更新卡片一个路子: 一个入口, 状态机在弹层里走完, 不用另开窗口.
+    fn render_update_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let weak = cx.entity().downgrade();
+        let current = env!("CARGO_PKG_VERSION");
+
+        Popover::new("check-update")
+            .anchor(Anchor::TopLeft)
+            .offset(px(6.))
+            .appearance(false)
+            .on_open_change(cx.listener(|view, open: &bool, _, cx| {
+                // 每次展开都重新查: 版本是过时的信息, 缓存它没意义
+                if *open {
+                    view.start_update_check(cx);
+                }
+            }))
+            .trigger(
+                Button::new("update-trigger")
+                    .ghost()
+                    .small()
+                    .text_color(muted)
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .tooltip("检查更新"),
+            )
+            .content(move |_, _, cx| {
+                let muted = cx.theme().muted_foreground;
+                let border = cx.theme().border;
+                let page = cx.theme().background;
+                let surface = cx.theme().popover;
+                let foreground = cx.theme().foreground;
+                let danger = cx.theme().danger;
+
+                let (phase, checked_at) = weak
+                    .upgrade()
+                    .map(|app| {
+                        let app = app.read(cx);
+                        (app.update.clone(), app.update_checked_at)
+                    })
+                    .unwrap_or((UpdatePhase::Idle, None));
+
+                let retry = |label: &'static str, weak: WeakEntity<PbixApp>| {
+                    // 外面再包一层行, 否则按钮会跟着这列拉满卡片宽
+                    div().flex().child(
+                        Button::new("update-retry")
+                            .outline()
+                            .small()
+                            .label(label)
+                            .on_click(move |_, _, cx| {
+                                if let Some(app) = weak.upgrade() {
+                                    let _ = app.update(cx, |app, cx| app.start_update_check(cx));
+                                }
+                            }),
+                    )
+                };
+
+                // 一行"说明 + 可选的下一步", 阶段之间只换这几样东西
+                let body: AnyElement = match phase {
+                    UpdatePhase::Idle | UpdatePhase::Checking => div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Progress::new("update-progress").loading(true))
+                                .child(div().text_sm().child("正在检查…")),
+                        )
+                        .into_any_element(),
+                    UpdatePhase::Latest { version } => div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("已是最新 · {version}")),
+                        )
+                        .into_any_element(),
+                    UpdatePhase::Available { version, url } => div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().child(format!("有新版本 {version}")))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("当前是 v{current}, 下载与安装还没接上")),
+                        )
+                        .child(
+                            div().flex().child(
+                                Button::new("update-open-page")
+                                    .primary()
+                                    .small()
+                                    .label("打开下载页")
+                                    .on_click(move |_, _, cx| cx.open_url(&url)),
+                            ),
+                        )
+                        .into_any_element(),
+                    UpdatePhase::NoRelease => div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(div().text_sm().child("还没有发布版本"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("仓库里暂时没有 release, 先按源码自己编"),
+                        )
+                        .child(retry("重新检查", weak.clone()))
+                        .into_any_element(),
+                    UpdatePhase::Failed { message } => div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(Icon::new(IconName::Info).xsmall().text_color(danger))
+                                .child(div().text_sm().text_color(foreground).child("检查失败")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("{message} · 需要能连上 GitHub")),
+                        )
+                        .child(retry("重新检查", weak.clone()))
+                        .into_any_element(),
+                };
+
+                let ago = checked_at
+                    .map(|at| format!("上次检查 {}", format_ago(at.elapsed())))
+                    .unwrap_or_else(|| "还没查过".to_string());
+
+                // 和提示条、导出规则同一套两层壳
+                div()
+                    .w(px(288.))
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(border)
+                    .bg(page)
+                    .p(px(6.))
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
+                            .blur_radius(px(8.))
+                            .spread_radius(px(-3.)),
+                        BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
+                            .blur_radius(px(3.))
+                            .spread_radius(px(-3.)),
+                    ])
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .rounded(px(11.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(surface)
+                            .px(px(14.))
+                            .py(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .child(div().text_sm().child("检查更新"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("当前 v{current}")),
+                                    ),
+                            )
+                            .child(body)
+                            .child(
+                                div()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(border)
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(ago),
+                            ),
+                    )
+            })
     }
 
     /// 标题行里的导出按钮, 紧挨着"CSV 怎么写出来"那个设置按钮的右边.

@@ -629,6 +629,30 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 - 输入框是独立实体, `new()` 里 `cx.observe(&column_filter, …)` 订阅一次, 敲字才会带动列表重画;
 - 全选 / 全不选目前仍作用于整张表, 不跟随过滤结果.
 
+### 10.18 标题栏换成"设置 + 检查更新"
+
+左卡片标题行原来放的是 `pbix2csv` 字标, 现在换成两个窗口级动作的图标按钮:
+
+```
+[⚙ 设置(占位)] [⟳ 检查更新]         …拖拽区…        [解析耗时] [📂 打开 .pbix]
+```
+
+- 字标没了, 拖窗口完全交给中间那段 `WindowControlArea::Drag`; 标题行左内边距从 16 收到 8, 让图标和上下元素对齐;
+- 两个图标都用 `Button::ghost().small()`, 和"打开 .pbix"同尺寸同色, 自带 tooltip;
+- **设置是占位**: 有图标有 tooltip(`设置(还没做)`), 点了不做任何事, 等设置页真做的时候再换;
+
+**检查更新**照 Peek 的路子: 一个入口, 状态机全在弹层里走完, 不另开窗口.
+
+- `UpdatePhase`: `Idle` / `Checking` / `Latest{version}` / `Available{version,url}` / `NoRelease` / `Failed{message}`;
+- 弹层每次展开都重查(`on_open_change` 里收到 `true` 就 `start_update_check`), 不缓存旧结果;
+- 查的是 GitHub 的 `releases/latest`(`https://api.github.com/repos/tansen87/pbix2csv/releases/latest`), **用系统自带 `curl.exe`**, 不引 HTTP 依赖: `-sS -m 15 -w "\n%{http_code}"`, 按最后一行状态码分流 —— `200` 解析 `tag_name`/`html_url`, `404` 是"仓库还没发过版本"(`NoRelease`), 其余算失败;
+- 版本比较自己做(`version_parts` + `is_newer`), 去掉前导 `v` 按点分段数字比, 解析不出的当 0, 不为这个引 `semver`;
+- 五种状态分别给一句人话 + 下一步: 检查中(`Progress::loading(true)`)、已是最新、`有新版本 vX` + `打开下载页`(`cx.open_url`)、还没有发布版本、检查失败(错误原文 + "需要能连上 GitHub");
+- 卡片和提示条 / 导出规则同一套两层壳(288 宽); 底部一行 `上次检查 x 秒前`(`format_ago`);
+- 按钮外面必须再包一层 `div().flex()`, 否则会跟着列宽拉满卡片(和导出规则里同一个坑).
+
+**还没做**: 真正的下载、minisign 验签、安装器交接(Peek 那套 `latest.json` + NSIS). 现在只查版本并把人送到 release 页.
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)
