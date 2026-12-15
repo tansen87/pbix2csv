@@ -693,7 +693,9 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 
 验证: 取 `WM_GETICON` 拿到句柄 → `Icon::FromHandle` → 存 PNG 比对, 48×48、透明背景正常.
 
-**没做**: exe 文件本身的图标(资源段). 那需要 `rc.exe`, 这台机器没装 Windows SDK, 编不出来; 任务栏和 Alt+Tab 走的是窗口图标, 已经覆盖. 等装好 SDK 再补 `build.rs` + `.ico`.
+**exe 图标**走资源段(照 Peek 的做法): `crates/gui/p2c.rc` 里一行 `1 ICON "icons/p2c.ico"`, `build.rs` 用 `embed-resource` 编进链接期. id 必须是 1 —— 那是 shell 在没有别的图标时挑的那个. 没有资源编译器时不挡构建, 只是 exe 没图标.
+
+`icons/p2c.ico` 由 `docs/p2c_icon.png` 生成, 六档 16/24/32/48/64/128/256, 每帧是 PNG 压缩数据(Vista 起支持). 生成时踩了个 PowerShell 的坑: `BinaryWriter.Write([uint16]…)` 会被 PS 选成 `Write(int)` 写成 4 字节, ICO 头直接错位, 整张图变成噪点 —— 最后用一段 C# 里强类型的代码写才正确.
 
 ---
 

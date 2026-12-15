@@ -5161,6 +5161,7 @@ dependencies = [
 name = "pbix2csv-gui"
 version = "0.1.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "image",
  "pbix2csv-core",
