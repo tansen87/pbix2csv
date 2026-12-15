@@ -2323,9 +2323,21 @@ impl PbixApp {
         let muted = cx.theme().muted_foreground;
         let radius = cx.theme().radius_lg;
 
-        let path_text = match &self.file {
-            Some(path) => path.display().to_string(),
-            None => "未选择文件, 点击左侧打开 .pbix 文件".into(),
+        // 路径分两段画: 目录可以中间省略, 文件名必须完整.
+        // 合成一个字符串交给 `truncate()` 的话, 挤掉的正好是末尾的文件名.
+        let (path_dir, path_name) = match &self.file {
+            Some(path) => {
+                let full = path.display().to_string();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                match full.strip_suffix(&name) {
+                    Some(dir) => (dir.to_string(), name),
+                    None => (full, String::new()),
+                }
+            }
+            None => (String::new(), String::new()),
         };
 
         let body = if self.file.is_none() {
@@ -2372,12 +2384,48 @@ impl PbixApp {
                             .h_full()
                             .window_control_area(WindowControlArea::Drag)
                             .child(
-                                div()
-                                    .max_w_full()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(path_text),
+                                if self.file.is_some() {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .min_w_0()
+                                        .max_w_full()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .whitespace_nowrap()
+                                                .text_overflow(TextOverflow::TruncateMiddle(
+                                                    "…".into(),
+                                                ))
+                                                .child(path_dir),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .whitespace_nowrap()
+                                                // 文件名太离谱时也得省略, 省略在中间,
+                                                // 至少还看得见扩展名
+                                                .text_overflow(TextOverflow::TruncateMiddle(
+                                                    "…".into(),
+                                                ))
+                                                .child(path_name),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .max_w_full()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("未选择文件, 点击左侧打开 .pbix 文件")
+                                        .into_any_element()
+                                },
                             ),
                     )
                     .child(self.render_export_settings(cx))
