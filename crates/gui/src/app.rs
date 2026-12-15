@@ -3332,50 +3332,95 @@ impl PbixApp {
         let title = self.toast_title();
         let detail = self.toast_detail();
 
+        // 打开所在文件夹做成"点结果"本身: 提示条里不再多一格按钮,
+        // 结果那行拿到全部宽度, 长表名不会被挤掉.
+        // 失败时点标题是"关掉错误", 不该顺手开一个文件夹, 所以那种情况下不给入口.
+        let open_dir = self
+            .file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .filter(|_| !failed);
+
+        let mut title_row = div()
+            .id("toast-open-folder")
+            .flex()
+            .items_center()
+            .gap_2()
+            .mx(px(-8.))
+            .px(px(8.))
+            .py(px(2.))
+            .rounded(px(6.));
+
+        let status_icon = if failed {
+            div()
+                .flex_shrink_0()
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(cx.theme().danger)
+                .into_any_element()
+        } else if exporting {
+            div()
+                .flex_shrink_0()
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(cx.theme().success)
+                .into_any_element()
+        } else {
+            Icon::new(IconName::Check)
+                .xsmall()
+                .text_color(muted)
+                .into_any_element()
+        };
+
+        title_row = title_row
+            .child(status_icon)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(title),
+            );
+
+        // 静态也留一点痕迹: 不然这一行看上去只是段文字, 没人会去点
+        if open_dir.is_some() {
+            title_row = title_row.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(Icon::new(IconName::FolderOpen).xsmall())
+                    .child("打开"),
+            );
+        }
+
+        // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
+        title_row = title_row.child(self.stopwatch.clone());
+
+        if let Some(dir) = open_dir {
+            title_row = title_row
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |_, _, _, _| {
+                    // explorer 打开目录, 失败也不值得打扰用户
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                }));
+        }
+
         let mut body = div()
             .flex()
             .flex_col()
             .gap_2()
             .flex_1()
             .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(if failed {
-                        div()
-                            .flex_shrink_0()
-                            .w(px(8.))
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(cx.theme().danger)
-                            .into_any_element()
-                    } else if exporting {
-                        div()
-                            .flex_shrink_0()
-                            .w(px(8.))
-                            .h(px(8.))
-                            .rounded_full()
-                            .bg(cx.theme().success)
-                            .into_any_element()
-                    } else {
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(muted)
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .child(title),
-                    )
-                    // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
-                    .child(self.stopwatch.clone()),
-            );
+            .child(title_row);
 
         if exporting {
             // 建流阶段没有行数可算百分比, 走不确定态, 别画一个假的 0%
@@ -3398,23 +3443,6 @@ impl PbixApp {
                     ),
             );
         }
-
-        // 导出结果就在 pbix 同目录, 给一个直达入口; 放在 × 左边, 不抢关闭的位置
-        let open_folder = self
-            .file
-            .as_deref()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .map(|dir| {
-                Button::new("toast-open-folder")
-                    .ghost()
-                    .small()
-                    .label("打开文件夹")
-                    .on_click(cx.listener(move |_, _, _, _| {
-                        // explorer 打开目录, 失败也不值得打扰用户
-                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
-                    }))
-            });
 
         let close = div()
             .id("toast-close")
@@ -3474,7 +3502,6 @@ impl PbixApp {
                             .px_4()
                             .py_3()
                             .child(body)
-                            .children(open_folder)
                             .child(close),
                     ),
             )
