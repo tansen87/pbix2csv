@@ -311,11 +311,26 @@ fn pick_assets(json: &serde_json::Value) -> (Option<String>, Option<String>) {
     (installer, sha)
 }
 
+/// 起控制台程序(curl / certutil)时要带 `CREATE_NO_WINDOW`.
+///
+/// 自己是 windows 子系统所以没有控制台, 但子进程是控制台程序, 系统会为它新开一个
+/// 控制台窗口, 表现就是点"检查更新"时闪一个黑框.
+fn hidden_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// 用系统自带的 curl 拉一次 latest release, 不引 HTTP 依赖.
 ///
 /// 返回 `Ok(None)` 表示"仓库还没发过版本"(HTTP 404), 和"检查失败"要分开说.
 fn fetch_latest_release(source: UpdateSource) -> Result<Option<Release>, String> {
-    let output = std::process::Command::new("curl")
+    let output = hidden_command("curl")
         .args([
             "-sS",
             "-m",
@@ -398,7 +413,7 @@ fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, St
         .unwrap_or("pbix2csv-setup.exe");
     let path = dir.join(name);
 
-    let sha_out = std::process::Command::new("curl")
+    let sha_out = hidden_command("curl")
         .args(["-sSL", "--fail", "-m", "30", "-A", "pbix2csv", sha_url])
         .output()
         .map_err(|err| format!("取校验文件失败: {err}"))?;
@@ -412,7 +427,7 @@ fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, St
         return Err("校验文件内容不是 sha256".to_string());
     }
 
-    let status = std::process::Command::new("curl")
+    let status = hidden_command("curl")
         .args([
             "-sSL",
             "--fail",
@@ -430,7 +445,7 @@ fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, St
         return Err("下载中断或地址失效".to_string());
     }
 
-    let hash_out = std::process::Command::new("certutil")
+    let hash_out = hidden_command("certutil")
         .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
         .output()
         .map_err(|err| format!("算摘要失败: {err}"))?;
