@@ -50,7 +50,7 @@ fn main() {
                     origin: point(px(220.), px(140.)),
                     size: size(px(1000.), px(680.)),
                 })),
-                window_min_size: Some(size(px(760.), px(460.))),
+                window_min_size: Some(size(px(880.), px(560.))),
                 icon: load_icon(),
                 titlebar: Some(TitlebarOptions {
                     title: Some("pbix2csv".into()),

@@ -19,6 +19,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Sizable};
@@ -38,6 +39,16 @@ enum Stage {
     Ready,
     Exporting,
     Done,
+}
+
+/// 设置弹窗左栏当前选中的分类; 右栏按这个切换内容.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum SettingsNav {
+    #[default]
+    Appearance,
+    Export,
+    Update,
+    About,
 }
 
 fn default_true() -> bool {
@@ -169,14 +180,6 @@ impl Settings {
         }
     }
 
-    fn delimiter_name(&self) -> &'static str {
-        match self.delimiter_byte() {
-            b'|' => "竖线",
-            b';' => "分号",
-            b'^' => "尖角号",
-            _ => "逗号",
-        }
-    }
     fn path() -> Option<PathBuf> {
         std::env::var_os("APPDATA")
             .map(|dir| PathBuf::from(dir).join("pbix2csv").join("settings.json"))
@@ -231,12 +234,14 @@ enum UpdatePhase {
     },
 }
 
+/// Gitee 官方图标(24 视窗, currentColor); 组件内置图标包里没有, 用内联 SVG 字节.
+const GITEE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.984 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12a12 12 0 0 0 12-12A12 12 0 0 0 12 0zm6.09 5.333c.328 0 .593.266.592.593v1.482a.594.594 0 0 1-.593.592H9.777c-.982 0-1.778.796-1.778 1.778v5.63c0 .327.266.592.593.592h5.63c.982 0 1.778-.796 1.778-1.778v-.296a.593.593 0 0 0-.592-.593h-4.15a.59.59 0 0 1-.592-.592v-1.482a.593.593 0 0 1 .593-.592h6.815c.327 0 .593.265.593.592v3.408a4 4 0 0 1-4 4H5.926a.593.593 0 0 1-.593-.593V9.778a4.444 4.444 0 0 1 4.445-4.444h8.296Z"/></svg>"#;
+
 /// 从哪个源查版本. 两边都是公开仓库, 只需要匿名读.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum UpdateSource {
     Github,
-    Gitee,
-}
+    Gitee,}
 
 impl UpdateSource {
     fn label(self) -> &'static str {
@@ -565,11 +570,14 @@ pub struct PbixApp {
     update_open: bool,
     /// 设置窗口开着吗
     settings_open: bool,
+    /// 设置弹窗左栏当前选中的分类
+    settings_nav: SettingsNav,
     /// 设置里的文件名前缀输入框
     prefix_input: Entity<InputState>,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
+    settings_scroll: ScrollHandle,
     _window_closed: Subscription,
 }
 
@@ -644,10 +652,12 @@ impl PbixApp {
             update_checked_at: None,
             update_open: false,
             settings_open: false,
+            settings_nav: SettingsNav::Appearance,
             prefix_input,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
+            settings_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
         };
         // 开了"启动时自动检查"就先静默查一次; 同一天只查一次, 别每次开窗都去烦 GitHub
@@ -845,6 +855,14 @@ impl PbixApp {
     /// 设置窗口的开关; 打开时把前缀输入框对齐到当前值.
     fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
         self.settings_open = open;
+        cx.notify();
+    }
+
+    fn set_settings_nav(&mut self, nav: SettingsNav, cx: &mut Context<Self>) {
+        if self.settings_nav == nav {
+            return;
+        }
+        self.settings_nav = nav;
         cx.notify();
     }
 
@@ -1846,21 +1864,39 @@ impl PbixApp {
                 ))
         };
 
+        // 一行一项: 左边标签 + 解释, 右边才是控件. 窄窗口也不会把两个分区挤成一坨.
         let row = |label: &'static str, control: AnyElement, hint: &'static str| {
             div()
                 .flex()
-                .flex_col()
-                .gap_1()
+                .items_start()
+                .gap_4()
                 .child(
                     div()
+                        .w(px(168.))
+                        .flex_shrink_0()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
+                        .flex_col()
+                        .gap_1()
+                        .pt(px(4.))
                         .child(div().text_sm().child(label))
-                        .child(div().flex_shrink_0().child(control)),
+                        .child(div().text_xs().text_color(muted).child(hint)),
                 )
-                .child(div().text_xs().text_color(muted).child(hint))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_end()
+                        .child(control),
+                )
+        };
+
+        let section = |title: &'static str| {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .font_weight(FontWeight::MEDIUM)
+                .child(title)
         };
 
         let close = div()
@@ -1877,76 +1913,92 @@ impl PbixApp {
             .child(Icon::new(IconName::Close).xsmall())
             .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx)));
 
-        let card = div()
-            .id("settings-card")
-            .w(px(400.))
-            .rounded(px(16.))
-            .border_1()
-            .border_color(border)
-            .bg(page)
-            .p(px(6.))
-            .shadow(vec![
-                BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.18))
-                    .blur_radius(px(20.))
-                    .spread_radius(px(-4.)),
-                BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.10))
-                    .blur_radius(px(6.))
-                    .spread_radius(px(-3.)),
-            ])
-            .child(
-                div()
+        let card = {
+            let primary = cx.theme().primary;
+
+            // 左栏导航: 点哪一项, 右栏切到对应分组
+            let nav_item = |id: &'static str, label: &'static str, target: SettingsNav, cx: &mut Context<Self>| {
+                let active = self.settings_nav == target;
+                let mut item = div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .text_sm()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| view.set_settings_nav(target, cx)));
+                item = if active {
+                    item.bg(hover)
+                        .text_color(foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                } else {
+                    item.text_color(muted)
+                        .hover(move |style| style.bg(hover.opacity(0.55)))
+                };
+                let bar = active
+                    .then(|| div().w(px(3.)).h(px(14.)).rounded(px(2.)).bg(primary));
+                item.children(bar).child(label).into_any_element()
+            };
+
+            // 右栏: 按当前导航分组渲染, 开关统一用 Switch
+            let pane: AnyElement = match self.settings_nav {
+                SettingsNav::Appearance => div()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .rounded(px(11.))
-                    .border_1()
-                    .border_color(border)
-                    .bg(surface)
-                    .px(px(16.))
-                    .py(px(14.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_sm().child("设置"))
-                            .child(close),
-                    )
+                    .gap_3()
                     .child(row(
                         "主题",
                         theme_seg(self.dark, cx).into_any_element(),
                         "亮暗切换只影响界面",
                     ))
+                    .into_any_element(),
+
+                SettingsNav::Export => div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    // CSV 导出规则排在前面, 文件名前缀和导完动作跟在后面
+                    .child(self.render_csv_rules(cx))
+                    .child(section("导出文件"))
                     .child(row(
                         "文件名前缀",
                         div()
-                            .w(px(150.))
+                            .w(px(200.))
                             .child(Input::new(&self.prefix_input).small())
                             .into_any_element(),
-                        "导出的文件叫「前缀+表名.csv」, 写在 pbix 同目录",
+                        "「前缀+表名.csv」, 写在 pbix 同目录",
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                Checkbox::new("set-auto-folder")
-                                    .checked(self.settings.auto_open_folder)
-                                    .label("导完后自动打开所在文件夹")
-                                    .on_click(cx.listener(|view, value: &bool, _, cx| {
-                                        view.set_auto_open_folder(*value, cx)
-                                    })),
-                            )
-                            .child(
-                                Checkbox::new("set-auto-update")
-                                    .checked(self.settings.auto_check_update)
-                                    .label("启动时自动检查更新, 每天一次")
-                                    .on_click(cx.listener(|view, value: &bool, _, cx| {
-                                        view.set_auto_check_update(*value, cx)
-                                    })),
-                            ),
-                    )
+                    .child(row(
+                        "自动打开文件夹",
+                        Switch::new("set-auto-folder")
+                            .checked(self.settings.auto_open_folder)
+                            .accessibility_label("导完后自动打开所在文件夹")
+                            .on_click(cx.listener(|view, value: &bool, _, cx| {
+                                view.set_auto_open_folder(*value, cx)
+                            }))
+                            .into_any_element(),
+                        "导出完成后打开所在目录",
+                    ))
+                    .into_any_element(),
+
+                SettingsNav::Update => div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(row(
+                        "自动检查更新",
+                        Switch::new("set-auto-update")
+                            .checked(self.settings.auto_check_update)
+                            .accessibility_label("启动时自动检查更新")
+                            .on_click(cx.listener(|view, value: &bool, _, cx| {
+                                view.set_auto_check_update(*value, cx)
+                            }))
+                            .into_any_element(),
+                        "启动时检查一次, 每天最多一次",
+                    ))
                     .child(row(
                         "更新源",
                         source_seg(
@@ -1954,88 +2006,193 @@ impl PbixApp {
                             cx,
                         )
                         .into_any_element(),
-                        "国内连 Gitee 更稳; 两个源发的是同一份 release",
+                        "国内连 Gitee 更稳, 两个源同一份 release",
                     ))
+                    .into_any_element(),
+
+                SettingsNav::About => div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
                             .flex()
-                            .flex_col()
+                            .items_center()
+                            .justify_between()
                             .gap_2()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(border)
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION"))),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Button::new("set-open-repo")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("打开仓库")
-                                                    .on_click(cx.listener(|view, _, _, cx| {
-                                                        cx.open_url(
-                                                            UpdateSource::from_setting(
-                                                                &view.settings.update_source,
-                                                            )
-                                                            .home(),
-                                                        )
-                                                    })),
-                                            )
-                                            .child(
-                                                Button::new("set-open-settings")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .label("打开设置文件")
-                                                    .on_click(cx.listener(|view, _, _, _| {
-                                                        view.open_settings_file()
-                                                    })),
-                                            ),
-                                    ),
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION"))),
                             )
                             .child(
-                                // 左一句"自动保存"当说明, 右下角才是恢复默认
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
                                     .gap_2()
                                     .child(
-                                        div()
-                                            .text_xs()
+                                        Button::new("set-open-github")
+                                            .ghost()
+                                            .xsmall()
                                             .text_color(muted)
-                                            .child("改动会自动保存"),
+                                            .tooltip("在 GitHub 上打开仓库")
+                                            .icon(Icon::default().path("icons/github.svg"))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.open_url(UpdateSource::Github.home())
+                                            })),
                                     )
                                     .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .child(
-                                                Button::new("set-reset-defaults")
-                                                    .outline()
-                                                    .small()
-                                                    .label("恢复默认")
-                                                    .on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            view.reset_defaults(window, cx)
-                                                        },
-                                                    )),
-                                            ),
+                                        Button::new("set-open-gitee")
+                                            .ghost()
+                                            .xsmall()
+                                            .text_color(muted)
+                                            .tooltip("在 Gitee 上打开仓库")
+                                            .icon(Icon::default().data(GITEE_SVG))
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.open_url(UpdateSource::Gitee.home())
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("set-open-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("打开设置文件")
+                                            .on_click(cx.listener(|view, _, _, _| {
+                                                view.open_settings_file()
+                                            })),
                                     ),
                             ),
-                    ),
-            );
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("改动会自动保存"),
+                            )
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("set-reset-defaults")
+                                        .outline()
+                                        .small()
+                                        .label("恢复默认")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.reset_defaults(window, cx)
+                                        })),
+                                ),
+                            ),
+                    )
+                    .into_any_element(),
+            };
+
+            div()
+                .id("settings-card")
+                .w(relative(0.78))
+                .min_w(px(560.))
+                .max_w(px(760.))
+                .h(relative(0.9))
+                .min_h(px(420.))
+                .max_h(px(660.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(16.))
+                .border_1()
+                .border_color(border)
+                .bg(page)
+                .p(px(6.))
+                .shadow(vec![
+                    BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.18))
+                        .blur_radius(px(20.))
+                        .spread_radius(px(-4.)),
+                    BoxShadow::new(px(0.), px(4.), hsla(0., 0., 0., 0.10))
+                        .blur_radius(px(6.))
+                        .spread_radius(px(-3.)),
+                ])
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_3()
+                        .rounded(px(11.))
+                        .border_1()
+                        .border_color(border)
+                        .bg(surface)
+                        .px(px(16.))
+                        .py(px(14.))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_sm().child("设置"))
+                                .child(close),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .w(px(150.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(nav_item("nav-appearance", "外观", SettingsNav::Appearance, cx))
+                                        .child(nav_item("nav-export", "导出", SettingsNav::Export, cx))
+                                        .child(nav_item("nav-update", "更新", SettingsNav::Update, cx))
+                                        .child(nav_item("nav-about", "关于", SettingsNav::About, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h_0()
+                                        // 往右让 8px, 滚动条落进面板留白里, 不压右边那排控件
+                                        .mr(px(-8.))
+                                        .child(
+                                            div()
+                                                .id("settings-pane")
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .overflow_y_scroll()
+                                                .track_scroll(&self.settings_scroll)
+                                                .pr(px(24.))
+                                                .pb_2()
+                                                .child(pane),
+                                        )
+                                        .child(
+                                            Scrollbar::vertical(&self.settings_scroll)
+                                                .id("settings-scrollbar")
+                                                // 平时不占视线, 滚轮一动才浮出来, 停一会儿自己淡出
+                                                .mode(ScrollbarMode::Scrolling)
+                                                .styles(|styles| {
+                                                    styles
+                                                        .track(|track| track.bg(surface).border_color(surface))
+                                                        .track_hover(|track| track.bg(surface).border_color(surface))
+                                                        .track_active(|track| track.bg(surface).border_color(surface))
+                                                }),
+                                        ),
+                                ),
+                        ),
+                )
+        };
 
         div()
             .id("settings-overlay")
@@ -2043,6 +2200,7 @@ impl PbixApp {
             .top_0()
             .left_0()
             .size_full()
+            .p(px(24.))
             .flex()
             .items_center()
             .justify_center()
@@ -2522,19 +2680,15 @@ impl PbixApp {
                                 },
                             ),
                     )
-                    .child(self.render_export_settings(cx))
-                    // 导出紧挨在"CSV 导出规则"右边, 再往右才是窗口按钮
+                    // 导出按钮紧挨在标题栏右侧, 再往右才是窗口按钮
                     .child(self.render_export_action(cx))
                     .child(self.render_window_buttons(maximized, cx)),
             )
             .child(body)
     }
 
-    /// 标题行右侧那一个按钮, 把当前设置说成人话: `逗号 · 全部引号 · CRLF`.
-    ///
-    /// 点开是五组选择, 每组左标签右分段、解释挂在下面; 关掉 `appearance` 自己画外壳,
-    /// 因为组件自带的那层只有一块面板, 套不出提示条那种"米色壳 + 亮面板"的两层.
-    fn render_export_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 设置弹窗"CSV 规则"分组: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行 / 空值占位.
+    fn render_csv_rules(&self, cx: &mut Context<Self>) -> AnyElement {
         let quote_all = self.settings.quote_all;
         let quote_to_underscore = self.settings.quote_to_underscore;
         let crlf = self.settings.crlf;
@@ -2542,361 +2696,259 @@ impl PbixApp {
         let delimiter = self.settings.delimiter.clone();
         let null_empty = self.settings.null_text.trim().is_empty();
         let null_input = self.null_input.clone();
-        let weak = cx.entity().downgrade();
-        let summary = self.csv_summary();
 
-        Popover::new("export-settings")
-            .anchor(Anchor::TopRight)
-            .offset(px(6.))
-            .appearance(false)
-            .trigger(
-                Button::new("export-settings-trigger")
-                    .ghost()
-                    .xsmall()
-                    .label(summary)
-                    .tooltip("CSV 导出规则"),
-            )
-            .content(move |_, _, cx| {
-                let muted = cx.theme().muted_foreground;
-                let hover = cx.theme().muted;
-                let border = cx.theme().border;
-                let page = cx.theme().background;
-                let surface = cx.theme().popover;
-                let foreground = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let hover = cx.theme().muted;
+        let border = cx.theme().border;
+        let surface = cx.theme().popover;
+        let foreground = cx.theme().foreground;
 
-                // 一格选项: 选中的抬成亮面, 未选的只有文字, hover 时浮一下
-                let pill = |id: &'static str,
-                            label: AnyElement,
-                            on: bool,
-                            action: fn(&mut PbixApp, &mut Context<PbixApp>)| {
-                    let weak = weak.clone();
-                    let mut pill = div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .h(px(24.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_click(move |_, _, cx| {
-                            if let Some(app) = weak.upgrade() {
-                                let _ = app.update(cx, |app, cx| action(app, cx));
-                            }
-                        });
-
-                    pill = if on {
-                        pill.bg(surface)
-                            .border_1()
-                            .border_color(border)
-                            .text_color(foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    } else {
-                        pill.text_color(muted)
-                            .hover(move |style| style.bg(surface.opacity(0.55)))
-                    };
-                    pill.child(label).into_any_element()
-                };
-
-                // 分段控件: 一条浅槽里并排放几格, 一眼能看出"这里是几选一"
-                let group = |items: Vec<AnyElement>| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .p(px(2.))
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(hover)
-                        .children(items)
-                };
-
-                let sym = |text: &'static str| {
-                    div()
-                        .font_family("Consolas")
-                        .text_color(muted)
-                        .child(text)
-                };
-
-                let label_two = |sym_text: &'static str, name: &'static str| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(sym(sym_text))
-                        .child(name)
-                        .into_any_element()
-                };
-
-                // 一行设置: 左边标签定宽, 右边控件 + 一句解释
-                let row = |label: &'static str, control: AnyElement, hint: &'static str| {
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap_3()
-                        .child(
-                            div()
-                                .w(px(66.))
-                                .flex_shrink_0()
-                                .pt(px(6.))
-                                .text_xs()
-                                .text_color(muted)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                // 控件按内容宽, 别被这列拉满整行
-                                .child(div().flex().child(control))
-                                .child(div().text_xs().text_color(muted).child(hint)),
-                        )
-                };
-
-                let delimiter_row = row(
-                    "分隔符",
-                    group(vec![
-                        pill(
-                            "seg-delim-comma",
-                            label_two(",", "逗号"),
-                            delimiter == ",",
-                            |app, cx| app.set_delimiter(",".into(), cx),
-                        ),
-                        pill(
-                            "seg-delim-pipe",
-                            label_two("|", "竖线"),
-                            delimiter == "|",
-                            |app, cx| app.set_delimiter("|".into(), cx),
-                        ),
-                        pill(
-                            "seg-delim-semicolon",
-                            label_two(";", "分号"),
-                            delimiter == ";",
-                            |app, cx| app.set_delimiter(";".into(), cx),
-                        ),
-                        pill(
-                            "seg-delim-caret",
-                            label_two("^", "尖角号"),
-                            delimiter == "^",
-                            |app, cx| app.set_delimiter("^".into(), cx),
-                        ),
-                    ])
-                    .into_any_element(),
-                    match delimiter.as_str() {
-                        "|" => "字段之间用竖线隔开",
-                        ";" => "字段之间用分号隔开",
-                        "^" => "字段之间用尖角号隔开",
-                        _ => "字段之间用逗号隔开",
-                    },
-                );
-
-                let quote_row = row(
-                    "引号",
-                    group(vec![
-                        pill("seg-quote-all", "全部字段".into_any_element(), quote_all, |app, cx| {
-                            app.set_quote_all(true, cx)
-                        }),
-                        pill("seg-quote-min", "仅必要".into_any_element(), !quote_all, |app, cx| {
-                            app.set_quote_all(false, cx)
-                        }),
-                    ])
-                    .into_any_element(),
-                    if quote_all {
-                        "每个字段都套一层双引号"
-                    } else {
-                        "只给含分隔符、换行或引号的字段加引号"
-                    },
-                );
-
-                let quote_char_row = row(
-                    "引号字符",
-                    group(vec![
-                        pill(
-                            "seg-quote-char-double",
-                            label_two("\"\"", "双写"),
-                            !quote_to_underscore,
-                            |app, cx| app.set_quote_to_underscore(false, cx),
-                        ),
-                        pill(
-                            "seg-quote-char-underscore",
-                            label_two("_", "下划线"),
-                            quote_to_underscore,
-                            |app, cx| app.set_quote_to_underscore(true, cx),
-                        ),
-                    ])
-                    .into_any_element(),
-                    if quote_to_underscore {
-                        "将字段内双引号替换为下划线"
-                    } else {
-                        "字段内双引号按标准写法输出"
-                    },
-                );
-
-                let eol_row = row(
-                    "换行",
-                    group(vec![
-                        pill("seg-eol-crlf", "CRLF".into_any_element(), crlf, |app, cx| {
-                            app.set_crlf(true, cx)
-                        }),
-                        pill("seg-eol-lf", "LF".into_any_element(), !crlf, |app, cx| {
-                            app.set_crlf(false, cx)
-                        }),
-                    ])
-                    .into_any_element(),
-                    if crlf {
-                        "Windows 换行, 每行以 CRLF 结尾"
-                    } else {
-                        "Unix 换行, 每行以 LF 结尾"
-                    },
-                );
-
-                let sanitize_row = row(
-                    "字段内换行",
-                    group(vec![
-                        pill(
-                            "seg-keep-breaks",
-                            "保留原样".into_any_element(),
-                            !sanitize_space,
-                            |app, cx| app.set_sanitize_space(false, cx),
-                        ),
-                        pill(
-                            "seg-space-breaks",
-                            "换成空格".into_any_element(),
-                            sanitize_space,
-                            |app, cx| app.set_sanitize_space(true, cx),
-                        ),
-                    ])
-                    .into_any_element(),
-                    if sanitize_space {
-                        "字段里的 CR、LF、TAB 换成空格"
-                    } else {
-                        "字段里的换行原样保留"
-                    },
-                );
-
-                let null_row = row(
-                    "空值占位",
-                    div()
-                        .w_full()
-                        .child(Input::new(&null_input).small())
-                        .into_any_element(),
-                    if null_empty {
-                        "留空时空白单元格什么都不写"
-                    } else {
-                        "空白单元格写成这段文字"
-                    },
-                );
-
-                let now = format!(
-                    "当前：{} · {}{} · {} · {}",
-                    match delimiter.as_str() {
-                        "|" => "竖线",
-                        ";" => "分号",
-                        "^" => "尖角号",
-                        _ => "逗号",
-                    },
-                    if quote_all { "全部引号" } else { "仅必要引号" },
-                    if quote_to_underscore {
-                        "(引号换成 _)"
-                    } else {
-                        ""
-                    },
-                    if crlf { "CRLF" } else { "LF" },
-                    if sanitize_space {
-                        "字段内换行换空格"
-                    } else {
-                        "字段内换行保留"
-                    },
-                );
-
-                // 外层: 比面板深一档的米色, 充当"边框那一圈"; 阴影挂这层, 两层一起投
-                div()
-                    .w(px(472.))
-                    .rounded(px(16.))
+        // 一格选项: 选中抬成亮面, 未选只有文字, hover 浮一下
+        let pill = |id: &'static str,
+                    label: AnyElement,
+                    on: bool,
+                    action: fn(&mut PbixApp, &mut Context<PbixApp>),
+                    cx: &mut Context<Self>| {
+            let mut pill = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .h(px(24.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_xs()
+                .cursor_pointer()
+                .on_click(cx.listener(move |view, _, _, cx| action(view, cx)));
+            pill = if on {
+                pill.bg(surface)
                     .border_1()
                     .border_color(border)
-                    .bg(page)
-                    .p(px(6.))
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
-                            .blur_radius(px(8.))
-                            .spread_radius(px(-3.)),
-                        BoxShadow::new(px(0.), px(3.), hsla(0., 0., 0., 0.08))
-                            .blur_radius(px(3.))
-                            .spread_radius(px(-3.)),
-                    ])
-                    // 内层: 内容面板, 圆角跟着缩一档
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .rounded(px(11.))
-                            .border_1()
-                            .border_color(border)
-                            .bg(surface)
-                            .px(px(14.))
-                            .py(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_baseline()
-                                    .gap_2()
-                                    .child(div().text_sm().child("CSV 导出规则"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("p2c_表名.csv · UTF-8"),
-                                    ),
-                            )
-                            .child(delimiter_row)
-                            .child(quote_row)
-                            .child(quote_char_row)
-                            .child(eol_row)
-                            .child(sanitize_row)
-                            .child(null_row)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .pt_3()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .child(div().text_xs().text_color(muted).child(now))
-                                    .child(div().text_xs().text_color(muted).child("Esc 关闭")),
-                            ),
-                    )
-            })
-    }
-
-    fn csv_summary(&self) -> String {
-        // 标题行这颗按钮只说"怎么切字段、怎么换行"这几件粗粒度的事;
-        // 引号字符、空值占位这类细节留在浮层里, 不往按钮上叠字.
-        let mut parts = vec![
-            self.settings.delimiter_name().to_string(),
-            if self.settings.quote_all {
-                "全部引号"
+                    .text_color(foreground)
+                    .font_weight(FontWeight::MEDIUM)
             } else {
-                "仅必要引号"
-            }
-            .to_string(),
-            if self.settings.crlf { "CRLF" } else { "LF" }.to_string(),
-        ];
+                pill.text_color(muted)
+                    .hover(move |style| style.bg(surface.opacity(0.55)))
+            };
+            pill.child(label).into_any_element()
+        };
 
-        let null_text = self.settings.null_text.trim();
-        if !null_text.is_empty() {
-            parts.push(format!("空值 {null_text}"));
-        }
+        // 分段控件: 一条浅槽里并排放几格, 一眼能看出"这里是几选一"
+        let group = |items: Vec<AnyElement>| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(hover)
+                .children(items)
+        };
 
-        parts.join(" · ")
+        let sym = |text: &'static str| {
+            div().font_family("Consolas").text_color(muted).child(text)
+        };
+        let label_two = |sym_text: &'static str, name: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(sym(sym_text))
+                .child(name)
+                .into_any_element()
+        };
+
+        // 一行一项: 左边标签 + 解释, 右边控件右对齐; 窄窗口时只压右边, 不会串行
+        let row = |label: &'static str, control: AnyElement, hint: &'static str| {
+            div()
+                .flex()
+                .items_start()
+                .gap_4()
+                .child(
+                    div()
+                        .w(px(168.))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .pt(px(4.))
+                        .child(div().text_sm().child(label))
+                        .child(div().text_xs().text_color(muted).child(hint)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .justify_end()
+                        .child(control),
+                )
+        };
+
+        let delimiter_row = row(
+            "分隔符",
+            group(vec![
+                pill(
+                    "seg-delim-comma",
+                    label_two(",", "逗号"),
+                    delimiter == ",",
+                    |app, cx| app.set_delimiter(",".into(), cx),
+                    cx,
+                ),
+                pill(
+                    "seg-delim-pipe",
+                    label_two("|", "竖线"),
+                    delimiter == "|",
+                    |app, cx| app.set_delimiter("|".into(), cx),
+                    cx,
+                ),
+                pill(
+                    "seg-delim-semicolon",
+                    label_two(";", "分号"),
+                    delimiter == ";",
+                    |app, cx| app.set_delimiter(";".into(), cx),
+                    cx,
+                ),
+                pill(
+                    "seg-delim-caret",
+                    label_two("^", "尖角号"),
+                    delimiter == "^",
+                    |app, cx| app.set_delimiter("^".into(), cx),
+                    cx,
+                ),
+            ])
+            .into_any_element(),
+            match delimiter.as_str() {
+                "|" => "字段之间用竖线隔开",
+                ";" => "字段之间用分号隔开",
+                "^" => "字段之间用尖角号隔开",
+                _ => "字段之间用逗号隔开",
+            },
+        );
+
+        let quote_row = row(
+            "引号",
+            group(vec![
+                pill("seg-quote-all", "全部字段".into_any_element(), quote_all, |app, cx| {
+                    app.set_quote_all(true, cx)
+                }, cx),
+                pill("seg-quote-min", "仅必要".into_any_element(), !quote_all, |app, cx| {
+                    app.set_quote_all(false, cx)
+                }, cx),
+            ])
+            .into_any_element(),
+            if quote_all {
+                "每个字段都套双引号"
+            } else {
+                "含分隔符或换行的才加"
+            },
+        );
+
+        let quote_char_row = row(
+            "引号字符",
+            group(vec![
+                pill(
+                    "seg-quote-char-double",
+                    label_two("\"\"", "双写"),
+                    !quote_to_underscore,
+                    |app, cx| app.set_quote_to_underscore(false, cx),
+                    cx,
+                ),
+                pill(
+                    "seg-quote-char-underscore",
+                    label_two("_", "下划线"),
+                    quote_to_underscore,
+                    |app, cx| app.set_quote_to_underscore(true, cx),
+                    cx,
+                ),
+            ])
+            .into_any_element(),
+            if quote_to_underscore {
+                "字段内双引号换成下划线"
+            } else {
+                "按标准写成两个双引号"
+            },
+        );
+
+        let eol_row = row(
+            "换行",
+            group(vec![
+                pill("seg-eol-crlf", "CRLF".into_any_element(), crlf, |app, cx| {
+                    app.set_crlf(true, cx)
+                }, cx),
+                pill("seg-eol-lf", "LF".into_any_element(), !crlf, |app, cx| {
+                    app.set_crlf(false, cx)
+                }, cx),
+            ])
+            .into_any_element(),
+            if crlf {
+                "每行以 CRLF 结尾"
+            } else {
+                "每行以 LF 结尾"
+            },
+        );
+
+        let sanitize_row = row(
+            "字段内换行",
+            group(vec![
+                pill(
+                    "seg-keep-breaks",
+                    "保留原样".into_any_element(),
+                    !sanitize_space,
+                    |app, cx| app.set_sanitize_space(false, cx),
+                    cx,
+                ),
+                pill(
+                    "seg-space-breaks",
+                    "换成空格".into_any_element(),
+                    sanitize_space,
+                    |app, cx| app.set_sanitize_space(true, cx),
+                    cx,
+                ),
+            ])
+            .into_any_element(),
+            if sanitize_space {
+                "CR、LF、TAB 换成空格"
+            } else {
+                "字段里的换行原样保留"
+            },
+        );
+
+        let null_row = row(
+            "空值占位",
+            div()
+                .w(px(200.))
+                .child(Input::new(&null_input).small())
+                .into_any_element(),
+            if null_empty {
+                "留空则什么都不写"
+            } else {
+                "写成这段文字"
+            },
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("CSV 格式"),
+            )
+            .child(delimiter_row)
+            .child(quote_row)
+            .child(quote_char_row)
+            .child(eol_row)
+            .child(sanitize_row)
+            .child(null_row)
+            .into_any_element()
     }
+
 
     fn render_window_buttons(
         &self,

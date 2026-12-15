@@ -117,6 +117,9 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.tokens.foreground = foreground.into();
         theme.tokens.muted_foreground = muted_foreground.into();
         theme.tokens.selection = selection.into();
+        // 开关: 未开轨用悬停那档暖灰, 滑块跟主按钮字色(米白 / 暗色抬亮)
+        theme.tokens.switch = muted.into();
+        theme.tokens.switch_thumb = primary_fg.into();
 
         theme.tokens.primary = primary.into();
         theme.tokens.primary_hover = primary_hover.into();
