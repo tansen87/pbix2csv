@@ -978,32 +978,19 @@ impl PbixApp {
                     } else {
                         div().into_any_element()
                     })
-                    // 打开文件用和窗口三键同一套画法: 26×26 方框 + `Icon::xsmall()`,
-                    // 这样字号、盒子和右边那三个键完全一致(Button 的图标会跟着按钮尺寸走,
-                    // 还会用正文色, 看起来比窗口键大一档)
-                    .child({
-                        let muted = cx.theme().muted_foreground;
-                        let hover = cx.theme().muted;
-                        div()
-                            .id("choose-file")
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .w(px(26.))
-                            .h(px(26.))
-                            .rounded(px(6.))
-                            .text_color(if busy { muted.opacity(0.4) } else { muted })
-                            .hover(move |style| style.bg(hover))
-                            .aria_label("打开 .pbix")
-                            .child(Icon::new(IconName::FolderOpen).xsmall())
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let busy = matches!(view.stage, Stage::Loading | Stage::Exporting);
-                                if !busy {
-                                    view.choose_file(cx);
-                                }
-                            }))
-                    }),
+                    // 打开文件: 用 ghost 小按钮, 好处是自带 tooltip 和忙时禁用;
+                    // 图标尺寸由按钮尺寸决定(和窗口三键同为 12px), 再把颜色压成 muted,
+                    // 不然它会用正文色, 看着比右边的窗口键重
+                    .child(
+                        Button::new("choose-file")
+                            .ghost()
+                            .xsmall()
+                            .text_color(cx.theme().muted_foreground)
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .tooltip("打开 .pbix")
+                            .disabled(busy)
+                            .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+                    ),
             )
             .child(self.render_table_pane(cx))
     }
