@@ -2395,9 +2395,13 @@ impl PbixApp {
                                         .overflow_hidden()
                                         .child(
                                             div()
-                                                .flex_1()
+                                                // 不给 flex_1: 路径短时按自身宽度排版, 不往右推;
+                                                // 路径长时靠默认的收缩吃掉多余宽度, 文件名那块不收缩
                                                 .min_w_0()
                                                 .whitespace_nowrap()
+                                                // 中间省略会丢掉最多一个字的宽度, 靠右对齐把这截空白
+                                                // 让到左边去; 否则它正好夹在 "\" 和文件名之间, 像多打了个空格
+                                                .text_right()
                                                 .text_overflow(TextOverflow::TruncateMiddle(
                                                     "…".into(),
                                                 ))
