@@ -170,36 +170,36 @@ mod tests {
     }
 
     #[test]
-    fn 分隔符不会撑开字段() {
+    fn delimiter_does_not_split_field() {
         let out = render(&[Some("a,b"), Some("c")], CsvOptions::default());
         assert_eq!(out, "\"c\",\"c\"\r\n\"a,b\",\"c\"\r\n");
     }
 
     #[test]
-    fn 引号双写() {
+    fn quote_is_doubled() {
         let out = render(&[Some("say \"hi\"")], CsvOptions::default());
         assert_eq!(out, "\"c\"\r\n\"say \"\"hi\"\"\"\r\n");
     }
 
     #[test]
-    fn 换行被引号包住且行数不多() {
+    fn embedded_newline_stays_in_one_row() {
         let out = render(&[Some("l1\r\nl2"), Some("x")], CsvOptions::default());
         assert_eq!(out, "\"c\",\"c\"\r\n\"l1\r\nl2\",\"x\"\r\n");
 
         // 回读必须只有 1 条数据行
-        let mut rdr = csv_reader(out.as_bytes());
+        let rdr = csv_reader(out.as_bytes());
         assert_eq!(rdr.len(), 2);
         assert_eq!(rdr[1], vec!["l1\r\nl2".to_string(), "x".to_string()]);
     }
 
     #[test]
-    fn 制表符与竖线() {
+    fn tab_and_pipe_are_plain_chars() {
         let out = render(&[Some("a\tb|c")], CsvOptions::default());
         assert_eq!(out, "\"c\"\r\n\"a\tb|c\"\r\n");
     }
 
     #[test]
-    fn 自定义分隔符() {
+    fn custom_delimiter() {
         // 换成 `;` 后, 逗号就是普通字符; 而字段里出现 `;` 时才需要引号
         let mut opts = CsvOptions::default();
         opts.delimiter = b';';
@@ -216,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_把控制字符换成空格() {
+    fn sanitize_replaces_control_chars_with_space() {
         let mut opts = CsvOptions::default();
         opts.sanitize = Sanitize::Space;
         let out = render(&[Some("a\r\nb\tc")], opts);
@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn minimal_模式只在必要时加引号() {
+    fn minimal_mode_quotes_only_when_needed() {
         let mut opts = CsvOptions::default();
         opts.quote_all = false;
         let out = render(&[Some("plain"), Some("a,b")], opts);
@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn 空值写成指定文本() {
+    fn null_written_as_placeholder() {
         let mut opts = CsvOptions::default();
         opts.null_text = "NULL".to_string();
         let out = render(&[Some("x"), None], opts);
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn lf_换行() {
+    fn lf_line_endings() {
         let mut opts = CsvOptions::default();
         opts.crlf = false;
         let out = render(&[Some("a")], opts);

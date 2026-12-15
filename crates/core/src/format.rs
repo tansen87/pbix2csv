@@ -121,7 +121,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 日序换算() {
+    fn ole_days_to_text_format() {
         // 期望值由 Python 的 datetime 算出, 不是手推
         assert_eq!(ole_days_to_text(0.0), "1899-12-30 00:00:00");
         assert_eq!(ole_days_to_text(2.0), "1900-01-01 00:00:00");
@@ -143,7 +143,7 @@ mod tests {
     }
 
     #[test]
-    fn 刻度换算() {
+    fn ticks_to_text_format() {
         assert_eq!(ticks_to_text(0), "1899-12-30 00:00:00");
         assert_eq!(ticks_to_text(1_728_000_000_000), "1900-01-01 00:00:00");
         assert_eq!(
@@ -161,7 +161,7 @@ mod tests {
     }
 
     #[test]
-    fn 跨零点不越界() {
+    fn no_overflow_past_midnight() {
         let day = 46024.0;
         let near = day + (MS_PER_DAY as f64 - 1.4) / MS_PER_DAY as f64;
         assert_eq!(ole_days_to_text(near), "2026-01-02 23:59:59.999");
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn decimal_按四位还原() {
+    fn decimal_scaled_by_four() {
         // 值来自 s6_types.pbix 的真实字典
         assert_eq!(decimal_text(12_345_678), "1234.5678");
         assert_eq!(decimal_text(-999_999), "-99.9999");
@@ -184,7 +184,7 @@ mod tests {
     }
 
     #[test]
-    fn 浮点不用科学计数法() {
+    fn float_without_scientific_notation() {
         assert_eq!(float_text(0.1), "0.1");
         assert_eq!(float_text(0.3333333333333333), "0.3333333333333333");
         assert_eq!(float_text(1e20), "100000000000000000000");
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn 按类型渲染() {
+    fn render_value_by_type() {
         assert_eq!(render_value(AmoType::Bool, Value::Int(1)), "true");
         assert_eq!(render_value(AmoType::Bool, Value::Int(0)), "false");
         assert_eq!(render_value(AmoType::Int64, Value::Int(42)), "42");
