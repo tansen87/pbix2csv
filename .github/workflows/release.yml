@@ -127,6 +127,15 @@ jobs:
           }
           Write-Host "Gitee release id = $($release.id)"
 
+          # 同名附件先删掉: 重跑同一版本时会话留下旧的一份, 应用按名字挑到旧摘要就永远校验失败
+          $existingFiles = @(& curl.exe -sS -m 60 "$api/releases/$($release.id)/attach_files?access_token=$($env:GITEE_TOKEN)" | ConvertFrom-Json)
+          foreach ($item in $existingFiles) {
+            if ($item.name -like "pbix2csv_${env:VERSION}_x64-setup.exe*") {
+              & curl.exe -sS -m 60 -X DELETE "$api/releases/$($release.id)/attach_files/$($item.id)?access_token=$($env:GITEE_TOKEN)" | Out-Null
+              Write-Host "清掉旧的 $($item.name)"
+            }
+          }
+
           foreach ($file in @(
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe",
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
