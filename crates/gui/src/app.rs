@@ -51,6 +51,9 @@ struct Settings {
     /// 每个字段都加引号(true) / 只在必要时加(false)
     #[serde(default = "default_true")]
     quote_all: bool,
+    /// 字段内的双引号换成 `_`(true) / 按标准双写成 `""`(false)
+    #[serde(default)]
+    quote_to_underscore: bool,
     /// 行尾用 CRLF(true) / LF(false)
     #[serde(default = "default_true")]
     crlf: bool,
@@ -100,6 +103,7 @@ impl Default for Settings {
             last_dir: None,
             include_hidden: false,
             quote_all: true,
+            quote_to_underscore: false,
             crlf: true,
             delimiter: default_delimiter(),
             sanitize_space: true,
@@ -745,6 +749,15 @@ impl PbixApp {
         cx.notify();
     }
 
+    fn set_quote_to_underscore(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.settings.quote_to_underscore == value {
+            return;
+        }
+        self.settings.quote_to_underscore = value;
+        self.settings.save();
+        cx.notify();
+    }
+
     fn set_crlf(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.settings.crlf == value {
             return;
@@ -806,6 +819,7 @@ impl PbixApp {
 /// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.quote_all = true;
+        self.settings.quote_to_underscore = false;
         self.settings.crlf = true;
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
@@ -1126,7 +1140,11 @@ impl PbixApp {
                 Sanitize::None
             },
             null_text: self.settings.null_text.clone(),
-            quote_to: None,
+            quote_to: if self.settings.quote_to_underscore {
+                Some('_')
+            } else {
+                None
+            },
         };
 
         self.rows_done = 0;
@@ -2447,6 +2465,7 @@ impl PbixApp {
     /// 因为组件自带的那层只有一块面板, 套不出提示条那种"米色壳 + 亮面板"的两层.
     fn render_export_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let quote_all = self.settings.quote_all;
+        let quote_to_underscore = self.settings.quote_to_underscore;
         let crlf = self.settings.crlf;
         let sanitize_space = self.settings.sanitize_space;
         let delimiter = self.settings.delimiter.clone();
@@ -2613,6 +2632,26 @@ impl PbixApp {
                     "仅必要时只给含分隔符, 换行或引号的字段套双引号",
                 );
 
+                let quote_char_row = row(
+                    "引号字符",
+                    group(vec![
+                        pill(
+                            "seg-quote-char-double",
+                            label_two("\"\"", "双写"),
+                            !quote_to_underscore,
+                            |app, cx| app.set_quote_to_underscore(false, cx),
+                        ),
+                        pill(
+                            "seg-quote-char-underscore",
+                            label_two("_", "下划线"),
+                            quote_to_underscore,
+                            |app, cx| app.set_quote_to_underscore(true, cx),
+                        ),
+                    ])
+                    .into_any_element(),
+                    "双写是标准的转义方式; 换成下划线给不认 \"\" 的下游, 换了就还原不回来",
+                );
+
                 let eol_row = row(
                     "换行",
                     group(vec![
@@ -2657,7 +2696,7 @@ impl PbixApp {
                 );
 
                 let now = format!(
-                    "当前：{} · {} · {} · {}",
+                    "当前：{} · {}{} · {} · {}",
                     match delimiter.as_str() {
                         "|" => "竖线",
                         ";" => "分号",
@@ -2665,6 +2704,11 @@ impl PbixApp {
                         _ => "逗号",
                     },
                     if quote_all { "全部引号" } else { "仅必要引号" },
+                    if quote_to_underscore {
+                        "(引号换成 _)"
+                    } else {
+                        ""
+                    },
                     if crlf { "CRLF" } else { "LF" },
                     if sanitize_space {
                         "字段内换行换空格"
@@ -2716,6 +2760,7 @@ impl PbixApp {
                             )
                             .child(delimiter_row)
                             .child(quote_row)
+                            .child(quote_char_row)
                             .child(eol_row)
                             .child(sanitize_row)
                             .child(null_row)
@@ -2747,6 +2792,9 @@ impl PbixApp {
         ];
 
         let null_text = self.settings.null_text.trim();
+        if self.settings.quote_to_underscore {
+            parts.push("引号→_".to_string());
+        }
         if !null_text.is_empty() {
             parts.push(format!("空值 {null_text}"));
         }
