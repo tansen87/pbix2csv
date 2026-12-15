@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号, 不带前缀 v(例如 0.1.0)"
+        description: "Version without the leading v (for example 0.1.0)"
         required: true
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 解析版本号
+      - name: Resolve version
         shell: pwsh
         run: |
           $version = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
@@ -41,13 +41,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: 测试
+      - name: Test
         run: cargo test -p pbix2csv-core --locked
 
-      - name: 构建
+      - name: Build
         run: cargo build --release -p pbix2csv-gui --locked
 
-      - name: 装 NSIS 并打包
+      - name: Install NSIS and build installer
         shell: pwsh
         run: |
           choco install nsis -y --no-progress
@@ -56,7 +56,7 @@ jobs:
             throw "安装包没有生成"
           }
 
-      - name: 算 sha256
+      - name: Compute sha256
         shell: pwsh
         run: |
           $installer = "installer\pbix2csv_${env:VERSION}_x64-setup.exe"
@@ -69,7 +69,7 @@ jobs:
           )
           "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - name: 发布 GitHub Release
+      - name: Publish GitHub Release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,7 +91,7 @@ jobs:
 
       # 镜像一份到 Gitee: 国内直连 GitHub 的下载经常断, 应用里可以选源.
       # 需要仓库 secret `GITEE_TOKEN`; 没有就跳过, 不让 GitHub 那边的发布失败.
-      - name: 镜像到 Gitee
+      - name: Mirror to Gitee
         shell: pwsh
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
