@@ -2780,21 +2780,29 @@ impl PbixApp {
     }
 
     fn csv_summary(&self) -> String {
-        let mut parts = vec![
-            self.settings.delimiter_name().to_string(),
+        // 引号字符并进引号那一项: 单独再加一个 `· 引号→_`, 窄窗时正好被挤掉,
+        // 看起来就像没生效一样
+        let quote = format!(
+            "{}{}",
             if self.settings.quote_all {
                 "全部引号"
             } else {
                 "仅必要引号"
+            },
+            if self.settings.quote_to_underscore {
+                "→_"
+            } else {
+                ""
             }
-            .to_string(),
+        );
+
+        let mut parts = vec![
+            self.settings.delimiter_name().to_string(),
+            quote,
             if self.settings.crlf { "CRLF" } else { "LF" }.to_string(),
         ];
 
         let null_text = self.settings.null_text.trim();
-        if self.settings.quote_to_underscore {
-            parts.push("引号→_".to_string());
-        }
         if !null_text.is_empty() {
             parts.push(format!("空值 {null_text}"));
         }

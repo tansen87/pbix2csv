@@ -328,6 +328,20 @@ mod tests {
         assert_eq!(out, "\"c\"\r\n\"a,_b_\"\r\n");
     }
 
+    #[test]
+    fn quote_to_replaces_every_quote_one_by_one() {
+        // 替换是"一个引号换一个下划线", 不是"一段引号换一个":
+        // 两个连着的引号(原本双写出来的那种)会变成两个下划线
+        let mut opts = CsvOptions::default();
+        opts.quote_to = Some('_');
+        let out = render(&[Some("a\"b"), Some("\"\""), Some("x\"\"y")], opts);
+        assert_eq!(out, "\"c\",\"c\",\"c\"\r\n\"a_b\",\"__\",\"x__y\"\r\n");
+        assert_eq!(
+            csv_reader(out.as_bytes())[1],
+            vec!["a_b".to_string(), "__".to_string(), "x__y".to_string()]
+        );
+    }
+
     // 极简 CSV 解析, 只为验证"一行还是一条数据"
     fn csv_reader(bytes: &[u8]) -> Vec<Vec<String>> {
         let text = String::from_utf8_lossy(bytes).to_string();
