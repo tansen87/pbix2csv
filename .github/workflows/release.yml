@@ -102,7 +102,6 @@ jobs:
           }
           $api = "https://gitee.com/api/v5/repos/tansen87/pbix2csv"
           $tag = "v$env:VERSION"
-          $body = @{ access_token = $env:GITEE_TOKEN; tag_name = $tag; name = "pbix2csv $env:VERSION"; target_commitish = "main"; body = "见 GitHub Release" }
 
           $existing = $null
           try {
@@ -112,9 +111,19 @@ jobs:
           }
 
           if ($existing) {
-            $release = Invoke-RestMethod -Uri "$api/releases/$($existing.id)" -Method Patch -Body $body -ErrorAction Stop
+            # 已经有了就直接用, 不 PATCH: PATCH 不带 content-type 会被 Gitee 拒
+            $release = $existing
           } else {
-            $release = Invoke-RestMethod -Uri "$api/releases" -Method Post -Body $body -ErrorAction Stop
+            # 用 JSON 提交, 表单编码 Gitee 也不认
+            $payload = @{
+              access_token = $env:GITEE_TOKEN
+              tag_name = $tag
+              name = "pbix2csv $env:VERSION"
+              target_commitish = "main"
+              body = "安装包见附件"
+            } | ConvertTo-Json
+            $release = Invoke-RestMethod -Uri "$api/releases" -Method Post `
+              -ContentType "application/json; charset=utf-8" -Body $payload -ErrorAction Stop
           }
           Write-Host "Gitee release id = $($release.id)"
 
@@ -122,14 +131,17 @@ jobs:
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe",
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
           )) {
-            # 令牌必须放 query: 放进 multipart 的 form 字段 Gitee 会当没登录(40001 登录失效)
-            try {
-              Invoke-RestMethod -Uri "$api/releases/$($release.id)/attach_files?access_token=$($env:GITEE_TOKEN)" `
-                -Method Post -Form @{ file = Get-Item $file } -TimeoutSec 900 -ErrorAction Stop | Out-Null
+            # 用 curl 发 multipart: 令牌必须放 query(放 form 字段 Gitee 会回 40001 登录失效);
+            # curl 本地和 runner 都有, 不依赖 pwsh 的 -Form
+            $resp = & curl.exe -sS -m 900 -X POST -F "file=@$file" `
+              "$api/releases/$($release.id)/attach_files?access_token=$($env:GITEE_TOKEN)" `
+              -w "`n%{http_code}"
+            $code = ($resp | Select-Object -Last 1)
+            if ($code -match "^20[01]$") {
               Write-Host "已上传 $(Split-Path $file -Leaf)"
-            } catch {
-              # 重跑同一版本时同名附件已经在了, 不算失败
-              Write-Host "上传 $(Split-Path $file -Leaf) 没成功: $($_.Exception.Message)"
+            } else {
+              # 重跑同一版本时同名附件已经在了, 交给下面的核对判断
+              Write-Host "上传 $(Split-Path $file -Leaf) 返回 $code"
             }
           }
 
