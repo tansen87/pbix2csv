@@ -3202,7 +3202,13 @@ impl PbixApp {
                     .text_xs()
                     .text_color(muted)
                     .child(format!("已选 {picked} / {total}")),
-            );
+            )
+            // 搜索框挨着"已选"放, 不再单独占一行; 宽度只够看几个字, 够用了
+            .children(if table_ix.is_some() {
+                Some(div().w(px(168.)).ml_1().child(Input::new(&self.column_filter).small()))
+            } else {
+                None
+            });
 
         // 过滤时补一个"匹配多少条", 否则看不出来列表被筛过
         if filtering {
@@ -3247,25 +3253,32 @@ impl PbixApp {
                 .unwrap_or(false);
             let tix = table_ix.unwrap_or(0);
 
-            // 悬停底色不顶到卡片边: 左右各留 8px, 和左侧表列表一样; 内边距从 24 减到 16,
-            // 加上外边距正好还是 24, 文字仍然和表头对齐
+            // 悬停底色不顶到卡片边: 左边 8px 和表列表对齐, 右边多留 16px 给滚动条,
+            // 不然滑块会压在色块上; 内边距从 24 减到 16, 加上外边距还是 24, 文字仍和表头对齐
             let row = div()
                 .id(("column-row", col_ix))
                 .flex()
                 .items_center()
                 .gap_3()
                 .h_8()
-                .mx_2()
+                .ml_2()
+                .mr_4()
                 .px_4()
                 .rounded(radius)
+                .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().muted))
+                // 整行都能切换这一列, 不用非得点到前面那个小方块
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if !can_toggle {
+                        return;
+                    }
+                    view.toggle_column(tix, col_ix, !checked, cx);
+                }))
                 .child(
+                    // 只画不接事件: 点击交给整行, 免得同一个点击被处理两次
                     Checkbox::new(("column-check", col_ix))
                         .checked(checked)
-                        .disabled(!can_toggle)
-                        .on_click(cx.listener(move |view, value: &bool, _, cx| {
-                            view.toggle_column(tix, col_ix, *value, cx);
-                        })),
+                        .disabled(!can_toggle),
                 )
                 .child(
                     div()
@@ -3315,17 +3328,7 @@ impl PbixApp {
             .min_w_0()
             .rounded(radius)
             .child(header)
-            // 搜索框只在选了表之后出现, 还没选表时没什么可搜的
-            .children(if table_ix.is_some() {
-                Some(
-                    div()
-                        .px_6()
-                        .pb_2()
-                        .child(Input::new(&self.column_filter).small()),
-                )
-            } else {
-                None
-            })
+            // 搜索框已经挪到表头那一行, 这里不再单独占一条
             .child(
                 div()
                     .relative()
