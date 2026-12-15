@@ -680,6 +680,21 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 
 **已知小问题**: 暗色下 tooltip 仍是浅底深字(读的是注册主题的 popover token, 上面的对齐没盖住它). 浅底提示在深色界面里能看清, 先留着; 真要改得在 `Theme::edit` 之后单独再写一次 token, 或者自己画 tooltip.
 
+### 10.20 窗口图标
+
+图标源文件 `docs/p2c_icon.png`(48×48, 32 位带 alpha), 编译期 `include_bytes!` 嵌进二进制, 运行时不依赖外部文件.
+
+**gpui 的 `WindowOptions.icon` 在 Windows 后端是空的** —— 源码里搜不到 `WM_SETICON`, 设了也没用(`WM_GETICON` 返回 0). 所以新增 `crates/gui/src/window_icon.rs`, 在 `open_window` 里自己挂:
+
+1. PNG → RGBA(用 `image`, 版本钉 `0.25`, 和 gpui 内部那份同一个 semver 段, 免得 `RgbaImage` 类型对不上);
+2. 转成 BGRA、行序**自下而上**的 32 位 DIB, 另配一张全 0 的 AND 掩码(每行按 WORD 补齐);
+3. `CreateBitmap` + `CreateIconIndirect` 得到 `HICON`, 再 `SendMessageW(WM_SETICON, ICON_BIG/ICON_SMALL)`;
+4. 两张位图用完 `DeleteObject`, 图标句柄交给窗口, 不自己 `DestroyIcon`.
+
+验证: 取 `WM_GETICON` 拿到句柄 → `Icon::FromHandle` → 存 PNG 比对, 48×48、透明背景正常.
+
+**没做**: exe 文件本身的图标(资源段). 那需要 `rc.exe`, 这台机器没装 Windows SDK, 编不出来; 任务栏和 Alt+Tab 走的是窗口图标, 已经覆盖. 等装好 SDK 再补 `build.rs` + `.ico`.
+
 ---
 
 ## 11. 实测记录(2026-12-14, 样本 testdata/test.pbix)

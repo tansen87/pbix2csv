@@ -9,10 +9,21 @@
 mod app;
 mod palette;
 mod window_fix;
+mod window_icon;
 mod worker;
 
 use app::PbixApp;
 use gpui_kit::*;
+
+/// 图标在编译期就嵌进来, 运行时不依赖外部文件.
+const ICON_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/p2c_icon.png"));
+
+/// 交给 gpui 的那份(目前只有 Linux/macOS 后端会读它).
+fn load_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    image::load_from_memory(ICON_PNG)
+        .ok()
+        .map(|img| std::sync::Arc::new(img.to_rgba8()))
+}
 
 fn main() {
     gpui_kit::application()
@@ -29,6 +40,7 @@ fn main() {
                     size: size(px(1000.), px(680.)),
                 })),
                 window_min_size: Some(size(px(760.), px(460.))),
+                icon: load_icon(),
                 titlebar: Some(TitlebarOptions {
                     title: Some("pbix2csv".into()),
                     appears_transparent: true,
@@ -40,6 +52,8 @@ fn main() {
             gpui_kit::open_window(options, cx, |window, cx| {
                 // 赶在第一帧之前把 DWM 描的强调色细线去掉
                 window_fix::remove_os_border(window);
+                // gpui 的 Windows 后端不处理 WindowOptions.icon, 自己挂一次
+                window_icon::apply(window, ICON_PNG);
                 cx.new(|cx| PbixApp::new(window, cx))
             })
             .detach_and_log_err(cx);

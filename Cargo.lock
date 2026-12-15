@@ -5162,6 +5162,7 @@ name = "pbix2csv-gui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
  "pbix2csv-core",
  "raw-window-handle",
  "serde",
