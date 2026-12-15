@@ -945,3 +945,6 @@ DateTime 是 OLE 日序这一点, 用 `2026-01-02 03:04:05` 对应的 `46024.127
 - VertiPaq 字典与哈希索引: 同上站点
 - DaxStudio 导出实现(对照, 仅作行为参考): `src/DaxStudio.Core/Exports/ExportDataWizardModel.cs`
 - XPress9 与 MS-XCA 的关系、Windows 自带解码器: https://www.pbixray.com/posts/
+### 10.21 发布版不挂控制台
+
+main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]`: release 的 PE 子系统是 WINDOWS_GUI, 双击不再先弹黑框; debug 仍是 CONSOLE, 本地跑还能看到 panic 和日志. 核对办法是读 PE 头 NumberOfRvaAndSizes 后面那个 Subsystem 字段(偏移 e_lfanew + 24 + 68): release = 2, debug = 3, 再枚举进程窗口类确认只有 `Zed::Window` 一类, 没有 `ConsoleWindowClass`.

@@ -6,6 +6,10 @@
 //! 标题栏是自绘的(`appears_transparent = true` 让 Windows 不再画非客户区),
 //! 所以最小化/最大化/关闭由 `app.rs` 里的三个 `WindowControlArea` 负责.
 
+// 发布版不挂控制台: 双击 exe 不该先弹一个黑框. debug 保持 console,
+// 本地跑的时候还能看见 panic / 日志.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod palette;
 mod window_fix;
