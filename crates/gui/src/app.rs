@@ -283,6 +283,8 @@ pub struct PbixApp {
     update: UpdatePhase,
     /// 上次查完的时刻, 用来显示"x 秒前"
     update_checked_at: Option<Instant>,
+    /// 更新卡片现在是不是开着; 用来把"刚打开"和"渲染时又报了一次 open"分开
+    update_open: bool,
     stopwatch: Entity<Stopwatch>,
     table_scroll: ScrollHandle,
     column_scroll: ScrollHandle,
@@ -340,6 +342,7 @@ impl PbixApp {
             column_filter,
             update: UpdatePhase::Idle,
             update_checked_at: None,
+            update_open: false,
             stopwatch,
             table_scroll: ScrollHandle::new(),
             column_scroll: ScrollHandle::new(),
@@ -1232,8 +1235,11 @@ impl PbixApp {
             .offset(px(6.))
             .appearance(false)
             .on_open_change(cx.listener(|view, open: &bool, _, cx| {
-                // 每次展开都重新查: 版本是过时的信息, 缓存它没意义
-                if *open {
+                // 只在"由关到开"那一刻去查; 这个回调每次渲染都会报一次 open,
+                // 不加这道门就会每帧重开一次检查, 永远停在"正在检查"
+                let was_open = view.update_open;
+                view.update_open = *open;
+                if *open && !was_open {
                     view.start_update_check(cx);
                 }
             }))
@@ -1277,8 +1283,15 @@ impl PbixApp {
                 };
 
                 // 一行"说明 + 可选的下一步", 阶段之间只换这几样东西
+                let checking = matches!(phase, UpdatePhase::Checking);
                 let body: AnyElement = match phase {
-                    UpdatePhase::Idle | UpdatePhase::Checking => div()
+                    // 没查过就是没查过, 别显示成"正在检查…"
+                    UpdatePhase::Idle => div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("还没检查过")
+                        .into_any_element(),
+                    UpdatePhase::Checking => div()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -1338,7 +1351,6 @@ impl PbixApp {
                                 .text_color(muted)
                                 .child("仓库里暂时没有 release, 先按源码自己编"),
                         )
-                        .child(retry("重新检查", weak.clone()))
                         .into_any_element(),
                     UpdatePhase::Failed { message } => div()
                         .flex()
@@ -1358,13 +1370,36 @@ impl PbixApp {
                                 .text_color(muted)
                                 .child(format!("{message} · 需要能连上 GitHub")),
                         )
-                        .child(retry("重新检查", weak.clone()))
                         .into_any_element(),
                 };
 
-                let ago = checked_at
-                    .map(|at| format!("上次检查 {}", format_ago(at.elapsed())))
-                    .unwrap_or_else(|| "还没查过".to_string());
+                let ago = checked_at.map(|at| format!("上次检查 {}", format_ago(at.elapsed())));
+
+                // 底栏: 左边一句"上次检查"(没查过就不写, 别和正文重复), 右边"重新检查"
+                let footer = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(match ago {
+                        Some(text) => div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(text)
+                            .into_any_element(),
+                        None => div().into_any_element(),
+                    })
+                    .child(if checking {
+                        div().into_any_element()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .child(retry("重新检查", weak.clone()))
+                            .into_any_element()
+                    });
 
                 // 和提示条、导出规则同一套两层壳
                 div()
@@ -1407,15 +1442,7 @@ impl PbixApp {
                                     ),
                             )
                             .child(body)
-                            .child(
-                                div()
-                                    .pt_2()
-                                    .border_t_1()
-                                    .border_color(border)
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(ago),
-                            ),
+                            .child(footer),
                     )
             })
     }

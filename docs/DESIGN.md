@@ -648,7 +648,8 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 - 查的是 GitHub 的 `releases/latest`(`https://api.github.com/repos/tansen87/pbix2csv/releases/latest`), **用系统自带 `curl.exe`**, 不引 HTTP 依赖: `-sS -m 15 -w "\n%{http_code}"`, 按最后一行状态码分流 —— `200` 解析 `tag_name`/`html_url`, `404` 是"仓库还没发过版本"(`NoRelease`), 其余算失败;
 - 版本比较自己做(`version_parts` + `is_newer`), 去掉前导 `v` 按点分段数字比, 解析不出的当 0, 不为这个引 `semver`;
 - 五种状态分别给一句人话 + 下一步: 检查中(`Progress::loading(true)`)、已是最新、`有新版本 vX` + `打开下载页`(`cx.open_url`)、还没有发布版本、检查失败(错误原文 + "需要能连上 GitHub");
-- 卡片和提示条 / 导出规则同一套两层壳(288 宽); 底部一行 `上次检查 x 秒前`(`format_ago`);
+- 卡片和提示条 / 导出规则同一套两层壳(288 宽); 底栏左边是 `上次检查 x 秒前`, 右边是 `重新检查`(检查中不给, 免得连点), 失败/无版本时正文不再各带一个按钮;
+- `on_open_change` 每次渲染都会报一次 `open`, 必须自己记 `update_open` 只在"由关到开"时启动检查, 否则会每帧重开一次、永远停在"正在检查"; `Idle` 和 `Checking` 也要分开 —— 没查过不能显示成"正在检查…";
 - 按钮外面必须再包一层 `div().flex()`, 否则会跟着列宽拉满卡片(和导出规则里同一个坑).
 
 **还没做**: 真正的下载、minisign 验签、安装器交接(Peek 那套 `latest.json` + NSIS). 现在只查版本并把人送到 release 页.
