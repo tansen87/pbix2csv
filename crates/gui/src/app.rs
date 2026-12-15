@@ -1040,7 +1040,7 @@ impl PbixApp {
                 .small()
                 .label(match included {
                     0 => "导出".to_string(),
-                    1 => "导出 CSV".to_string(),
+                    1 => "导出".to_string(),
                     n => format!("导出 {n} 张表"),
                 })
                 .disabled(!can_export)
@@ -1324,7 +1324,7 @@ impl PbixApp {
                         ),
                     ])
                     .into_any_element(),
-                    "字段里的 CR、LF、TAB 换成空格",
+                    "字段里的 CR, LF, TAB 换成空格",
                 );
 
                 let null_row = row(
@@ -1333,7 +1333,7 @@ impl PbixApp {
                         .w_full()
                         .child(Input::new(&null_input).small())
                         .into_any_element(),
-                    "空白单元格写成这段文字，留空就什么都不写",
+                    "空白单元格写成这段文字, 留空则什么都不写",
                 );
 
                 let now = format!(
