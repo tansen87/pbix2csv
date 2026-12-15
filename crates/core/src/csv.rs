@@ -248,6 +248,48 @@ mod tests {
         assert_eq!(out, "\"c\"\n\"a\"\n");
     }
 
+    #[test]
+    fn lone_quote_becomes_four_quotes() {
+        // 只有 1 个双引号最容易被手写 CSV 弄错: 字段值 `"` 落地是 4 个引号 ——
+        // 外层一对包住字段, 里面那个自己再双写一遍
+        let out = render(&[Some("\"")], CsvOptions::default());
+        assert_eq!(out, "\"c\"\r\n\"\"\"\"\r\n");
+
+        // minimal 模式也一样: 反向解析回来还是 1 个引号
+        let mut opts = CsvOptions::default();
+        opts.quote_all = false;
+        let out = render(&[Some("\"")], opts);
+        assert_eq!(out, "c\r\n\"\"\"\"\r\n");
+        assert_eq!(csv_reader(out.as_bytes())[1], vec!["\"".to_string()]);
+    }
+
+    #[test]
+    fn quote_at_both_edges() {
+        // 值本身以引号开头结尾时, 两端各连写 3 个: 外层起始引号 + 双写的那一个
+        let out = render(&[Some("\"abc\"")], CsvOptions::default());
+        assert_eq!(out, "\"c\"\r\n\"\"\"abc\"\"\"\r\n");
+        assert_eq!(csv_reader(out.as_bytes())[1], vec!["\"abc\"".to_string()]);
+    }
+
+    #[test]
+    fn minimal_mode_quotes_a_field_holding_one_quote() {
+        // 不带其它特殊字符、只有 1 个引号的字段, 也必须加引号, 否则会顶开字段边界
+        let mut opts = CsvOptions::default();
+        opts.quote_all = false;
+        let out = render(&[Some("a\"b"), Some("plain")], opts);
+        assert_eq!(out, "c,c\r\n\"a\"\"b\",plain\r\n");
+        assert_eq!(csv_reader(out.as_bytes())[1], vec!["a\"b".to_string(), "plain".to_string()]);
+    }
+
+    #[test]
+    fn sanitize_keeps_quotes_doubled() {
+        // 换行被压成空格时, 引号照样双写, 两件事互不影响
+        let mut opts = CsvOptions::default();
+        opts.sanitize = Sanitize::Space;
+        let out = render(&[Some("a\"b\r\nc")], opts);
+        assert_eq!(out, "\"c\"\r\n\"a\"\"b c\"\r\n");
+    }
+
     // 极简 CSV 解析, 只为验证"一行还是一条数据"
     fn csv_reader(bytes: &[u8]) -> Vec<Vec<String>> {
         let text = String::from_utf8_lossy(bytes).to_string();
