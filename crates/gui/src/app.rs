@@ -759,6 +759,62 @@ impl PbixApp {
         cx.notify();
     }
 
+    /// 表 / 列共用的一格总开关, 替掉原来的"全选 + 全不选"两个按钮.
+    ///
+    /// 三态一次说清: 全选是实心勾, 选了一部分是实心横杠, 一个没选是空格子.
+    /// 点一下在"全选"和"全不选"之间切; 想只取消某几行, 用行上的勾.
+    fn render_select_toggle(
+        &self,
+        id: &'static str,
+        all: bool,
+        some: bool,
+        columns: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let primary = cx.theme().primary;
+        let fg = cx.theme().primary_foreground;
+        let border = cx.theme().border;
+        let card = cx.theme().secondary;
+        let disabled = self.stage == Stage::Exporting;
+
+        let mut box_el = div()
+            .id(id)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if all || some { primary } else { border })
+            .bg(if all || some { primary } else { card });
+
+        if all {
+            box_el = box_el.child(Icon::new(IconName::Check).xsmall().text_color(fg));
+        } else if some {
+            box_el = box_el
+                .child(div().w(px(7.)).h(px(1.5)).rounded_full().bg(fg));
+        }
+
+        if disabled {
+            return box_el.opacity(0.5).into_any_element();
+        }
+
+        box_el
+            .cursor_pointer()
+            .hover(move |style| style.border_color(primary))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let next = !all;
+                if columns {
+                    view.select_all_columns(next, cx);
+                } else {
+                    view.set_all_tables(next, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
     fn set_crlf(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.settings.crlf == value {
             return;
@@ -3039,6 +3095,11 @@ impl PbixApp {
             list = list.child(row);
         }
 
+        let included_total = self.included_count();
+        let table_total = self.tables.len();
+        let all_tables = table_total > 0 && included_total == table_total;
+        let some_tables = included_total > 0 && included_total < table_total;
+
         div()
             .flex()
             .flex_col()
@@ -3048,32 +3109,23 @@ impl PbixApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
                     .px_4()
                     .h_9()
+                    .child(self.render_select_toggle(
+                        "tables-toggle",
+                        all_tables,
+                        some_tables,
+                        false,
+                        cx,
+                    ))
                     .child(div().text_xs().text_color(muted).child("表"))
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_xs()
                             .text_color(muted)
-                            .child(format!("{} / {}", self.included_count(), self.tables.len())),
-                    )
-                    .child(
-                        Button::new("tables-all")
-                            .ghost()
-                            .xsmall()
-                            .label("全选")
-                            .disabled(self.stage == Stage::Exporting)
-                            .on_click(cx.listener(|view, _, _, cx| view.set_all_tables(true, cx))),
-                    )
-                    .child(
-                        Button::new("tables-none")
-                            .ghost()
-                            .xsmall()
-                            .label("全不选")
-                            .disabled(self.stage == Stage::Exporting)
-                            .on_click(cx.listener(|view, _, _, cx| view.set_all_tables(false, cx))),
+                            .child(format!("{included_total} / {table_total}")),
                     ),
             )
             .child(
@@ -3134,12 +3186,16 @@ impl PbixApp {
         };
         let filtering = !query.is_empty();
 
+        let all_cols = total > 0 && picked == total;
+        let some_cols = picked > 0 && picked < total;
+
         let mut header = div()
             .flex()
             .items_center()
-            .gap_3()
+            .gap_2()
             .px_6()
             .h_10()
+            .child(self.render_select_toggle("columns-toggle", all_cols, some_cols, true, cx))
             .child(div().text_xs().text_color(muted).child("列"))
             .child(
                 div()
@@ -3171,7 +3227,7 @@ impl PbixApp {
             );
         }
 
-        let mut header = header
+        let header = header
             .child(div().flex_1())
             .child(
                 Checkbox::new("show-hidden")
@@ -3182,24 +3238,6 @@ impl PbixApp {
                         view.toggle_hidden(*checked, cx);
                     })),
             );
-
-        if can_toggle && table_ix.is_some() {
-            header = header
-                .child(
-                    Button::new("select-all")
-                        .ghost()
-                        .xsmall()
-                        .label("全选")
-                        .on_click(cx.listener(|view, _, _, cx| view.select_all_columns(true, cx))),
-                )
-                .child(
-                    Button::new("select-none")
-                        .ghost()
-                        .xsmall()
-                        .label("全不选")
-                        .on_click(cx.listener(|view, _, _, cx| view.select_all_columns(false, cx))),
-                );
-        }
 
         let mut rows = div().flex().flex_col();
         for (col_ix, col) in &visible {
