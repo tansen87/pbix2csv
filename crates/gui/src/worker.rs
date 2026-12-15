@@ -5,16 +5,16 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use pbix2csv_core::abf::Abf;
 use pbix2csv_core::csv::CsvOptions;
-use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
+use pbix2csv_core::export::{ExportOptions, ExportProgress, export_table};
 use pbix2csv_core::metadata::Model;
-use pbix2csv_core::xpress9::{load_abf, AbfData};
+use pbix2csv_core::xpress9::{AbfData, load_abf};
 
 /// 解压缓冲上限, 超过就走临时文件 + mmap
 const MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
@@ -69,7 +69,10 @@ pub enum Event {
         segments: usize,
     },
     Exported(ExportSummary),
-    Failed { stage: &'static str, message: String },
+    Failed {
+        stage: &'static str,
+        message: String,
+    },
 }
 
 pub struct Worker {
@@ -198,7 +201,9 @@ fn open(path: &PathBuf) -> Result<Loaded, String> {
         .next()
         .ok_or_else(|| "这个文件里没有 metadata.sqlitedb".to_string())?;
 
-    let bytes = abf.read(data.as_slice(), entry).map_err(|e| e.to_string())?;
+    let bytes = abf
+        .read(data.as_slice(), entry)
+        .map_err(|e| e.to_string())?;
     let model = Model::open(bytes).map_err(|e| e.to_string())?;
 
     Ok(Loaded { data, model })
@@ -224,7 +229,8 @@ fn export(
 
     let total = target.rows;
 
-    let file = std::fs::File::create(out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
+    let file =
+        std::fs::File::create(out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
     let writer = std::io::BufWriter::with_capacity(4 << 20, file);
 
     let started = Instant::now();

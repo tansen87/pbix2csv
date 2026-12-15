@@ -1,6 +1,6 @@
 //! PBIX 容器层: ZIP 条目、DataModel 形态识别.
 //!
-//! DataModel 是 ZIP 里的一个条目, 本身带着自己的压缩(Analysis Services 备份流), 
+//! DataModel 是 ZIP 里的一个条目, 本身带着自己的压缩(Analysis Services 备份流),
 //! 所以必须先识别形态, 才能决定后面怎么解.
 
 use std::fs::File;
@@ -51,7 +51,7 @@ impl DataModelForm {
         if text.starts_with(SIG_XPRESS9_SINGLE) {
             return Self::XPress9Single;
         }
-        // 实测签名可能是 "This backup was created using XPress9 compression.", 
+        // 实测签名可能是 "This backup was created using XPress9 compression.",
         // 这里再兜一层前缀匹配, 兼容末尾措辞的细微差异.
         if text.starts_with("This backup was created using XPress9") {
             return Self::XPress9Single;

@@ -1,6 +1,6 @@
 //! 列数据解码(S4): `.idfmeta` 段表 + `.idf` 的 RLE/位打包 + 值编码.
 //!
-//! `.idfmeta`(每个分区一个, Kaitai 结构, 见参考实现 `IdfmetaParser`): 
+//! `.idfmeta`(每个分区一个, Kaitai 结构, 见参考实现 `IdfmetaParser`):
 //!
 //! ```text
 //! "<1:CP\0" u8 n
@@ -17,7 +17,7 @@
 //! [可选] SDOs: "<1:SDOs\0" n × CSDOs("<1:CSDOs\0" i64 size, i64 offset …) "SDOs:1>\0"
 //! ```
 //!
-//! `.idf`(顺序排列的段): 
+//! `.idf`(顺序排列的段):
 //!
 //! ```text
 //! u64 primary_count
@@ -26,11 +26,11 @@
 //! sub_count × u64(位打包的 64 位字)
 //! ```
 //!
-//! 解码规则(RLE + 位打包混合): 
+//! 解码规则(RLE + 位打包混合):
 //! - `data_value + 已消费的位打包个数 == 0xFFFFFFFF` 时, 这一段取位打包流;
 //! - 否则把 `data_value` 重复 `repeat_value` 次(重复次数按段声明的 records 截断).
 //!
-//! 值编码列(没有 `.dictionary` 的数值列)用 `value = (id + BaseId) / Magnitude`, 
+//! 值编码列(没有 `.dictionary` 的数值列)用 `value = (id + BaseId) / Magnitude`,
 //! `id == 2` 是 NULL 哨兵.
 
 use crate::abf::Abf;
@@ -294,7 +294,7 @@ fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
 
 /// 从 `.idf` 的当前位置读一个段, 并把游标推进到下一段起点.
 ///
-/// `.idf` 是段顺序排列的, 所以流式导出用游标按需取段即可, 
+/// `.idf` 是段顺序排列的, 所以流式导出用游标按需取段即可,
 /// 不需要把整个文件(大模型几百 MB)切成结构体常驻内存.
 /// 实测 SDOs 里的 `segment_data_size` 可能是 0, 不能依赖它切分.
 pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegment>> {
@@ -377,18 +377,15 @@ fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64
 ///
 /// 有字典的列按字典取值(字符串字典 / 数值字典), 否则走值编码
 /// `(id + BaseId) / Magnitude`.最终按列类型渲染(S6).
-pub fn decode_column_text(
-    abf: &Abf,
-    data: &[u8],
-    col: &ColumnInfo,
-) -> Result<Vec<Option<String>>> {
+pub fn decode_column_text(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<Option<String>>> {
     if let Some(dict_name) = col.dictionary.as_deref() {
         let entry = abf
             .find(dict_name)
             .into_iter()
             .next()
             .ok_or_else(|| Error::Format(format!("ABF 里找不到 {dict_name}")))?;
-        let dict = Dictionary::parse(abf.read(data, entry)?)?;
+        let dict = Dictionary::parse(abf.read(data, entry)?)
+            .map_err(|e| Error::Format(format!("列 {} 的字典: {e}", col.name)))?;
 
         let ids = decode_column_ids(abf, data, col)?;
         let mut out = Vec::with_capacity(ids.len());
@@ -419,11 +416,7 @@ fn format_number(v: f64) -> String {
 }
 
 /// 解一列值编码(无字典)的数值, 返回文本前的 f64 值;NULL 为 None.
-pub fn decode_value_column(
-    abf: &Abf,
-    data: &[u8],
-    col: &ColumnInfo,
-) -> Result<Vec<Option<f64>>> {
+pub fn decode_value_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<Option<f64>>> {
     if col.dictionary.is_some() {
         return Err(Error::Unsupported(format!(
             "列 {} 有字典, S4 只做了值编码列(放 S5)",
@@ -563,10 +556,9 @@ impl<'a> Cur<'a> {
             .pos
             .checked_add(n)
             .ok_or_else(|| Error::Format("偏移溢出".into()))?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| Error::Format(format!("读取越界: 需要 {n} 字节, 剩 {}", self.remaining())))?;
+        let slice = self.buf.get(self.pos..end).ok_or_else(|| {
+            Error::Format(format!("读取越界: 需要 {n} 字节, 剩 {}", self.remaining()))
+        })?;
         self.pos = end;
         Ok(slice)
     }

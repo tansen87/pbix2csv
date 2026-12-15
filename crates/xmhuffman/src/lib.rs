@@ -1,6 +1,6 @@
 //! VertiPaq 规范 Huffman 字符串解码(FFI).
 //!
-//! C 内核来自 `vendor/xmhuffman`(`Hugoberry/xmhuffman-cython`, MIT), 
+//! C 内核来自 `vendor/xmhuffman`(`Hugoberry/xmhuffman-cython`, MIT),
 //! 只做三件事: 把 128 字节的"半字节压缩码长表"展开成 256 个码长、
 //! 建规范 Huffman 解码表、按位偏移逐条解字符串.
 //!
@@ -17,11 +17,7 @@ const TABLE_SIZE: usize = 1 << MAX_CODE_LEN;
 unsafe extern "C" {
     fn xmh_decompress_encode_array(in128: *const u8, out256: *mut u8);
     fn xmh_swap_pairs(in_buf: *const u8, out_buf: *mut u8, n: usize);
-    fn xmh_build_table(
-        lengths256: *const u8,
-        table: *mut u16,
-        out_max_len: *mut c_uint,
-    ) -> c_int;
+    fn xmh_build_table(lengths256: *const u8, table: *mut u16, out_max_len: *mut c_uint) -> c_int;
     fn xmh_decode_page(
         swapped: *const u8,
         swapped_len: usize,

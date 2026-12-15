@@ -33,7 +33,10 @@ unsafe extern "C" {
 pub enum Error {
     Init,
     /// 解压长度与期望不符(输入损坏或压缩格式不是 XPress9)
-    Size { expected: usize, got: usize },
+    Size {
+        expected: usize,
+        got: usize,
+    },
     /// 单个 chunk 超过 2GB, 超出 C 接口的 int 范围
     TooLarge(usize),
 }
@@ -67,16 +70,14 @@ impl Decoder {
 
     /// 解一个 chunk.
     ///
-    /// `compressed` 要包含 32 字节的 node 头(也就是 chunk 头里那个 `compressed` 大小的整块), 
+    /// `compressed` 要包含 32 字节的 node 头(也就是 chunk 头里那个 `compressed` 大小的整块),
     /// 与 `pbixray` 的用法一致.
     pub fn decompress(&mut self, compressed: &[u8], out_size: usize) -> Result<Vec<u8>, Error> {
         let in_len: c_int = compressed
             .len()
             .try_into()
             .map_err(|_| Error::TooLarge(compressed.len()))?;
-        let out_len: c_int = out_size
-            .try_into()
-            .map_err(|_| Error::TooLarge(out_size))?;
+        let out_len: c_int = out_size.try_into().map_err(|_| Error::TooLarge(out_size))?;
 
         let mut out = vec![0u8; out_size];
         let produced = unsafe {

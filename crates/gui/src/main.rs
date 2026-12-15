@@ -20,7 +20,10 @@ use app::PbixApp;
 use gpui_kit::*;
 
 /// 图标在编译期就嵌进来, 运行时不依赖外部文件.
-const ICON_PNG: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/p2c_icon.png"));
+const ICON_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../docs/p2c_icon.png"
+));
 
 /// 交给 gpui 的那份(目前只有 Linux/macOS 后端会读它).
 fn load_icon() -> Option<std::sync::Arc<image::RgbaImage>> {

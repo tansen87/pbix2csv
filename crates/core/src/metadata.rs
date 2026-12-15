@@ -1,6 +1,6 @@
 //! 元数据层(S3): 读 `metadata.sqlitedb`, 把"表 → 列 → 存储文件"讲清楚.
 //!
-//! 依据实测(`testdata/small.pbix` 的 metadata.sqlitedb, 68 张表): 
+//! 依据实测(`testdata/small.pbix` 的 metadata.sqlitedb, 68 张表):
 //! 表名不带 `TMSCHEMA_` 前缀, 直接是 `Table` / `Column` / `ColumnStorage` …
 //!
 //! ```text

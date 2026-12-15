@@ -25,8 +25,8 @@ pub fn remove_os_border(window: &Window) {
             if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
                 use windows::Win32::Foundation::HWND;
                 use windows::Win32::Graphics::Dwm::{
-                    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABLED,
-                    DwmSetWindowAttribute,
+                    DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+                    DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute,
                 };
 
                 let hwnd = HWND(win32.hwnd.get() as *mut core::ffi::c_void);
