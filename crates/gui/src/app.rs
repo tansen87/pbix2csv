@@ -20,6 +20,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::theme::ActiveTheme as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::*;
 use pbix2csv_core::csv::{CsvOptions, Sanitize};
@@ -3386,21 +3387,7 @@ impl PbixApp {
                     .child(title),
             );
 
-        // 静态也留一点痕迹: 不然这一行看上去只是段文字, 没人会去点
-        if open_dir.is_some() {
-            title_row = title_row.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(Icon::new(IconName::FolderOpen).xsmall())
-                    .child("打开"),
-            );
-        }
-
+        // 行尾不再放图标和"打开"两个字, 那一行就只剩文案; 提示交给 tooltip
         // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
         title_row = title_row.child(self.stopwatch.clone());
 
@@ -3408,6 +3395,8 @@ impl PbixApp {
             title_row = title_row
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
+                .tooltip_show_delay(Duration::from_millis(350))
+                .tooltip(|window, cx| Tooltip::new("打开所在文件夹").build(window, cx))
                 .on_click(cx.listener(move |_, _, _, _| {
                     // explorer 打开目录, 失败也不值得打扰用户
                     let _ = std::process::Command::new("explorer").arg(&dir).spawn();
