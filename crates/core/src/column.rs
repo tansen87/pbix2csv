@@ -388,7 +388,8 @@ pub fn decode_column_text(
             .into_iter()
             .next()
             .ok_or_else(|| Error::Format(format!("ABF 里找不到 {dict_name}")))?;
-        let dict = Dictionary::parse(abf.read(data, entry)?)?;
+        let dict = Dictionary::parse(abf.read(data, entry)?)
+            .map_err(|e| Error::Format(format!("列 {} 的字典: {e}", col.name)))?;
 
         let ids = decode_column_ids(abf, data, col)?;
         let mut out = Vec::with_capacity(ids.len());

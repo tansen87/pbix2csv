@@ -89,7 +89,11 @@ impl<'a> ColumnStream<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| Error::Format(format!("ABF 里找不到字典 {name}")))?;
-                Some(Dictionary::parse(abf.read(data, entry)?)?)
+                // 带上列名: 一张表几十列, 报错只说"字典"没法定位是哪一列
+                Some(
+                    Dictionary::parse(abf.read(data, entry)?)
+                        .map_err(|e| Error::Format(format!("列 {} 的字典: {e}", col.name)))?,
+                )
             }
             None => None,
         };
