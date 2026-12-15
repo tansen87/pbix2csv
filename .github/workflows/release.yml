@@ -122,7 +122,24 @@ jobs:
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe",
             "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
           )) {
-            Invoke-RestMethod -Uri "$api/releases/$($release.id)/attach_files" -Method Post `
-              -Form @{ access_token = $env:GITEE_TOKEN; file = Get-Item $file } -ErrorAction Stop
-            Write-Host "已上传 $(Split-Path $file -Leaf)"
+            # 令牌必须放 query: 放进 multipart 的 form 字段 Gitee 会当没登录(40001 登录失效)
+            try {
+              Invoke-RestMethod -Uri "$api/releases/$($release.id)/attach_files?access_token=$($env:GITEE_TOKEN)" `
+                -Method Post -Form @{ file = Get-Item $file } -TimeoutSec 900 -ErrorAction Stop | Out-Null
+              Write-Host "已上传 $(Split-Path $file -Leaf)"
+            } catch {
+              # 重跑同一版本时同名附件已经在了, 不算失败
+              Write-Host "上传 $(Split-Path $file -Leaf) 没成功: $($_.Exception.Message)"
+            }
           }
+
+          # 最后核对一遍: 应用只认 "*-setup.exe" 和同名 .sha256, 缺一个就不会自动安装
+          $check = Invoke-RestMethod -Uri "$api/releases/tags/$tag" -Method Get -ErrorAction Stop
+          $names = @($check.assets | ForEach-Object { $_.name })
+          foreach ($want in @(
+            "pbix2csv_${env:VERSION}_x64-setup.exe",
+            "pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
+          )) {
+            if ($names -notcontains $want) { throw "Gitee release 上缺 $want" }
+          }
+          Write-Host "Gitee 镜像完成: $($names -join ', ')"
