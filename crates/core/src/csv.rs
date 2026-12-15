@@ -206,6 +206,13 @@ mod tests {
         opts.quote_all = false;
         let out = render(&[Some("a,b"), Some("c;d")], opts);
         assert_eq!(out, "c;c\r\na,b;\"c;d\"\r\n");
+
+        // `^` 同理: 正则里常见的字符, 想当分隔符用也没问题
+        let mut opts = CsvOptions::default();
+        opts.delimiter = b'^';
+        opts.quote_all = false;
+        let out = render(&[Some("a^b"), Some("c")], opts);
+        assert_eq!(out, "c^c\r\n\"a^b\"^c\r\n");
     }
 
     #[test]

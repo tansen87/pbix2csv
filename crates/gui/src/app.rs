@@ -88,6 +88,7 @@ impl Settings {
         match self.delimiter.as_str() {
             "|" => b'|',
             ";" => b';',
+            "^" => b'^',
             _ => b',',
         }
     }
@@ -96,6 +97,7 @@ impl Settings {
         match self.delimiter_byte() {
             b'|' => "竖线",
             b';' => "分号",
+            b'^' => "尖角号",
             _ => "逗号",
         }
     }
@@ -1266,9 +1268,15 @@ impl PbixApp {
                             delimiter == ";",
                             |app, cx| app.set_delimiter(";".into(), cx),
                         ),
+                        pill(
+                            "seg-delim-caret",
+                            label_two("^", "尖角号"),
+                            delimiter == "^",
+                            |app, cx| app.set_delimiter("^".into(), cx),
+                        ),
                     ])
                     .into_any_element(),
-                    "字段之间用这个字符隔开；字段里出现同一字符时由引号保护，不会错行",
+                    "字段之间用这个字符隔开; 字段里出现同一字符时由引号保护",
                 );
 
                 let quote_row = row(
@@ -1282,7 +1290,7 @@ impl PbixApp {
                         }),
                     ])
                     .into_any_element(),
-                    "仅必要时只给含分隔符、换行或引号的字段套引号，文件更小",
+                    "仅必要时只给含分隔符, 换行或引号的字段套双引号",
                 );
 
                 let eol_row = row(
@@ -1296,7 +1304,7 @@ impl PbixApp {
                         }),
                     ])
                     .into_any_element(),
-                    "Windows 的默认换行；LF 是 Unix 换行",
+                    "Windows 的默认换行; LF 是 Unix 换行",
                 );
 
                 let sanitize_row = row(
@@ -1316,7 +1324,7 @@ impl PbixApp {
                         ),
                     ])
                     .into_any_element(),
-                    "字段里的 CR、LF、TAB 换成空格，只认行的下游工具就不会错行",
+                    "字段里的 CR、LF、TAB 换成空格",
                 );
 
                 let null_row = row(
@@ -1330,12 +1338,11 @@ impl PbixApp {
 
                 let now = format!(
                     "当前：{} · {} · {} · {}",
-                    if delimiter == "|" {
-                        "竖线"
-                    } else if delimiter == ";" {
-                        "分号"
-                    } else {
-                        "逗号"
+                    match delimiter.as_str() {
+                        "|" => "竖线",
+                        ";" => "分号",
+                        "^" => "尖角号",
+                        _ => "逗号",
                     },
                     if quote_all { "全部引号" } else { "仅必要引号" },
                     if crlf { "CRLF" } else { "LF" },
@@ -1379,12 +1386,12 @@ impl PbixApp {
                                     .flex()
                                     .items_baseline()
                                     .gap_2()
-                                    .child(div().text_sm().child("CSV 怎么写出来"))
+                                    .child(div().text_sm().child("CSV 导出规则"))
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(muted)
-                                            .child("p2c_表名.csv · UTF-8 无 BOM"),
+                                            .child("p2c_表名.csv · UTF-8"),
                                     ),
                             )
                             .child(delimiter_row)
