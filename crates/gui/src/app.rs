@@ -574,14 +574,22 @@ impl PbixApp {
         cx.notify();
     }
 
-    /// CSV 的各项回到出厂值; 不动界面、更新那些偏好.
-    fn reset_csv_defaults(&mut self, cx: &mut Context<Self>) {
+    /// 把导出的各项偏好回到出厂值(主题与更新偏好在别处, 不在这里动),
+/// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
+    fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.quote_all = true;
         self.settings.crlf = true;
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
         self.settings.null_text = String::new();
+        self.settings.prefix = default_prefix();
         self.settings.save();
+
+        self.null_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.prefix_input.update(cx, |state, cx| {
+            state.set_value(default_prefix(), window, cx)
+        });
         cx.notify();
     }
 
@@ -1451,6 +1459,7 @@ impl PbixApp {
             .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx)));
 
         let card = div()
+            .id("settings-card")
             .w(px(400.))
             .rounded(px(16.))
             .border_1()
@@ -1564,27 +1573,32 @@ impl PbixApp {
                                     ),
                             )
                             .child(
+                                // 左一句"自动保存"当说明, 右下角才是恢复默认
                                 div()
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
                                     .child(
-                                        Button::new("set-reset-csv")
-                                            .outline()
-                                            .small()
-                                            .label("恢复 CSV 默认")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.reset_csv_defaults(cx)
-                                            })),
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("改动会自动保存"),
                                     )
                                     .child(
-                                        Button::new("set-done")
-                                            .primary()
-                                            .small()
-                                            .label("完成")
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.set_settings_open(false, cx)
-                                            })),
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("set-reset-defaults")
+                                                    .outline()
+                                                    .small()
+                                                    .label("恢复默认")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.reset_defaults(window, cx)
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),
@@ -1599,18 +1613,10 @@ impl PbixApp {
             .flex()
             .items_center()
             .justify_center()
+            .bg(hsla(0., 0., 0., 0.28))
+            // 遮罩只负责挡点击和压暗, 不接"点空白关闭": 关窗口只有右上角那个 ×.
+            // 这样卡片里任何控件都不会因为冒泡把窗口关掉.
             .occlude()
-            // 背板自己收点击, 卡片在它上面, 点卡片不会关
-            .child(
-                div()
-                    .id("settings-scrim")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .bg(hsla(0., 0., 0., 0.28))
-                    .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx))),
-            )
             .child(card)
             .into_any_element()
     }
