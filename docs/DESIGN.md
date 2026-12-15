@@ -979,3 +979,18 @@ main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_s
 ### 10.24 空态不显示表列表
 
 没打开文件时左卡片只留标题行那排图标(设置 / 检查更新 / 主题 / 打开), `表 0 / 0 全选 全不选` 和空列表整块不渲染 —— 一个空列表没有可操作的东西, 留着只是噪音. 门开在 `render_left_card`: `self.file.is_some()` 才挂 `render_table_pane`; `file` 在 `load()` 一开始就被赋值, 所以"正在读取"那条仍然能看到.
+
+### 10.25 更新源: GitHub / Gitee
+
+`Settings.update_source` 存 `github` / `gitee`, 设置里两格分段切换; 切换后会清掉上一个源的结果(`UpdatePhase::Idle` + `update_checked_at = None`), 因为"GitHub 上已是最新"拿到 Gitee 上没有意义.
+
+两个地址:
+
+| 源 | 接口 | 仓库页 |
+| --- | --- | --- |
+| GitHub | `api.github.com/repos/tansen87/pbix2csv/releases/latest` | `github.com/tansen87/pbix2csv` |
+| Gitee | `gitee.com/api/v5/repos/tansen87/pbix2csv/releases/latest` | `gitee.com/tansen87/pbix2csv` |
+
+两边都是公开仓库, 匿名读即可; 返回的 `tag_name` / `html_url` / `body` 字段名一致, 所以一个解析函数吃两个源. 404 一律当"这个源还没发过版本", 不混进"检查失败". 卡片标题旁会标出当前源(检查更新 **GitHub**), 否则两个地址给出不同结果时会被当成 bug. 卡片正文除了版本号, 还带发布说明的前四行(`notes_preview`, 多于四行补一个省略号), 以及 `打开下载页`.
+
+版本号还是 `crates/gui/Cargo.toml` 的 `0.1.0`, 打 `v0.1.0` 标签推上去就是第一个 release 的起点; 下载与安装(Peek 那套 latest.json + minisign + NSIS)仍未接, 现在到"看到新版本 → 去下载页"为止.

@@ -77,6 +77,13 @@ struct Settings {
     /// 上次自动检查的日期(`2026-12-15`), 用来做"每天最多查一次"
     #[serde(default)]
     update_checked_on: String,
+    /// 从哪个源查更新: `github` / `gitee`
+    #[serde(default = "default_update_source")]
+    update_source: String,
+}
+
+fn default_update_source() -> String {
+    "github".to_string()
 }
 
 fn default_prefix() -> String {
@@ -102,6 +109,7 @@ impl Default for Settings {
             auto_open_folder: false,
             auto_check_update: true,
             update_checked_on: String::new(),
+            update_source: default_update_source(),
         }
     }
 }
@@ -192,34 +200,81 @@ impl Settings {
     }
 }
 
-/// 更新检查只做"查一下到哪个版本了"; 下载与安装还没接.
+/// 更新检查的阶段; 下载与安装还没接, 现在到"有新版本 + 打开下载页"为止.
 #[derive(Clone)]
 enum UpdatePhase {
     Idle,
     Checking,
-    Latest { version: String },
-    Available { version: String, url: String },
-    /// GitHub 上还没有任何 release
+    Latest {
+        version: String,
+    },
+    Available {
+        version: String,
+        url: String,
+        notes: String,
+    },
+    /// 这个源上还没有任何 release
     NoRelease,
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
+}
+
+/// 从哪个源查版本. 两边都是公开仓库, 只需要匿名读.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum UpdateSource {
+    Github,
+    Gitee,
+}
+
+impl UpdateSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Github => "GitHub",
+            Self::Gitee => "Gitee",
+        }
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Self::Github => "https://api.github.com/repos/tansen87/pbix2csv/releases/latest",
+            Self::Gitee => "https://gitee.com/api/v5/repos/tansen87/pbix2csv/releases/latest",
+        }
+    }
+
+    fn home(self) -> &'static str {
+        match self {
+            Self::Github => "https://github.com/tansen87/pbix2csv",
+            Self::Gitee => "https://gitee.com/tansen87/pbix2csv",
+        }
+    }
+
+    /// 设置文件里存的是小写名字, 手改错了就退回 GitHub.
+    fn from_setting(text: &str) -> Self {
+        match text {
+            "gitee" => Self::Gitee,
+            _ => Self::Github,
+        }
+    }
+
+    fn as_setting(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Gitee => "gitee",
+        }
+    }
 }
 
 struct Release {
     version: String,
     url: String,
+    notes: String,
 }
-
-/// 只认这一个仓库的 latest release; 换仓库改这里.
-const RELEASE_API: &str =
-    "https://api.github.com/repos/tansen87/pbix2csv/releases/latest";
-
-/// 设置窗口里"打开仓库"去的地址.
-const RELEASE_PAGE: &str = "https://github.com/tansen87/pbix2csv";
 
 /// 用系统自带的 curl 拉一次 latest release, 不引 HTTP 依赖.
 ///
 /// 返回 `Ok(None)` 表示"仓库还没发过版本"(HTTP 404), 和"检查失败"要分开说.
-fn fetch_latest_release() -> Result<Option<Release>, String> {
+fn fetch_latest_release(source: UpdateSource) -> Result<Option<Release>, String> {
     let output = std::process::Command::new("curl")
         .args([
             "-sS",
@@ -231,7 +286,7 @@ fn fetch_latest_release() -> Result<Option<Release>, String> {
             "pbix2csv",
             "-w",
             "\n%{http_code}",
-            RELEASE_API,
+            source.api(),
         ])
         .output()
         .map_err(|err| format!("调不动 curl: {err}"))?;
@@ -256,15 +311,42 @@ fn fetch_latest_release() -> Result<Option<Release>, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
+            let notes = json
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             if version.is_empty() {
                 return Err("返回里没有 tag_name".to_string());
             }
-            Ok(Some(Release { version, url }))
+            Ok(Some(Release {
+                version,
+                url,
+                notes,
+            }))
         }
         "404" => Ok(None),
         "" => Err("没有拿到响应".to_string()),
         other => Err(format!("HTTP {other}")),
     }
+}
+
+/// 发布说明只留前几行: 卡片只有 288 宽, 一整篇 changelog 会把它撑爆.
+fn notes_preview(notes: &str) -> String {
+    let mut lines: Vec<&str> = notes
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.trim().is_empty())
+        .take(4)
+        .collect();
+    let more = notes.lines().filter(|l| !l.trim().is_empty()).count() > lines.len();
+    let mut text = lines.join("\n");
+    lines.clear();
+    if more {
+        text.push_str("\n…");
+    }
+    text
 }
 
 fn version_parts(text: &str) -> Vec<u32> {
@@ -574,6 +656,18 @@ impl PbixApp {
         cx.notify();
     }
 
+    /// 换源之后把结果清掉: 上一个源的"已是最新"放在新源上没有任何意义.
+    fn set_update_source(&mut self, value: UpdateSource, cx: &mut Context<Self>) {
+        if self.settings.update_source == value.as_setting() {
+            return;
+        }
+        self.settings.update_source = value.as_setting().to_string();
+        self.settings.save();
+        self.update = UpdatePhase::Idle;
+        self.update_checked_at = None;
+        cx.notify();
+    }
+
     /// 把导出的各项偏好回到出厂值(主题与更新偏好在别处, 不在这里动),
 /// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -616,8 +710,12 @@ impl PbixApp {
         self.update = UpdatePhase::Checking;
         cx.notify();
 
+        // 查哪个源在发起这一刻就定下来, 中途切换设置也不會影响这次请求
+        let source = UpdateSource::from_setting(&self.settings.update_source);
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async { fetch_latest_release() }).await;
+            let result = cx
+                .background_spawn(async move { fetch_latest_release(source) })
+                .await;
             let _ = this.update(cx, |app, cx| app.finish_update_check(result, cx));
         })
         .detach();
@@ -638,6 +736,7 @@ impl PbixApp {
                     UpdatePhase::Available {
                         version: release.version,
                         url: release.url,
+                        notes: notes_preview(&release.notes),
                     }
                 } else {
                     UpdatePhase::Latest {
@@ -1433,6 +1532,58 @@ impl PbixApp {
                 .child(pill("set-theme-dark", "暗色", on_dark, true))
         };
 
+        // 更新源: 两格分段, 和主题那组同一个画法
+        let source_seg = |current: UpdateSource, cx: &mut Context<Self>| {
+            let pill = |id: &'static str, label: &'static str, on: bool, value: UpdateSource| {
+                let mut pill = div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(24.))
+                    .px(px(12.))
+                    .rounded(px(6.))
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_update_source(value, cx);
+                    }));
+                pill = if on {
+                    pill.bg(surface)
+                        .border_1()
+                        .border_color(border)
+                        .text_color(foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                } else {
+                    pill.text_color(muted)
+                        .hover(move |style| style.bg(surface.opacity(0.55)))
+                };
+                pill.child(label).into_any_element()
+            };
+
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(border)
+                .bg(hover)
+                .child(pill(
+                    "set-source-github",
+                    "GitHub",
+                    current == UpdateSource::Github,
+                    UpdateSource::Github,
+                ))
+                .child(pill(
+                    "set-source-gitee",
+                    "Gitee",
+                    current == UpdateSource::Gitee,
+                    UpdateSource::Gitee,
+                ))
+        };
+
         let row = |label: &'static str, control: AnyElement, hint: &'static str| {
             div()
                 .flex()
@@ -1502,7 +1653,7 @@ impl PbixApp {
                     .child(row(
                         "主题",
                         theme_seg(self.dark, cx).into_any_element(),
-                        "亮暗切换只影响界面, 和导出的 CSV 无关",
+                        "亮暗切换只影响界面",
                     ))
                     .child(row(
                         "文件名前缀",
@@ -1520,7 +1671,7 @@ impl PbixApp {
                             .child(
                                 Checkbox::new("set-auto-folder")
                                     .checked(self.settings.auto_open_folder)
-                                    .label("一次性导完后自动打开所在文件夹")
+                                    .label("导完后自动打开所在文件夹")
                                     .on_click(cx.listener(|view, value: &bool, _, cx| {
                                         view.set_auto_open_folder(*value, cx)
                                     })),
@@ -1534,6 +1685,15 @@ impl PbixApp {
                                     })),
                             ),
                     )
+                    .child(row(
+                        "更新源",
+                        source_seg(
+                            UpdateSource::from_setting(&self.settings.update_source),
+                            cx,
+                        )
+                        .into_any_element(),
+                        "国内连 Gitee 更稳; 两个源发的是同一份 release",
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1563,9 +1723,14 @@ impl PbixApp {
                                                     .ghost()
                                                     .xsmall()
                                                     .label("打开仓库")
-                                                    .on_click(|_, _, cx| {
-                                                        cx.open_url(RELEASE_PAGE)
-                                                    }),
+                                                    .on_click(cx.listener(|view, _, _, cx| {
+                                                        cx.open_url(
+                                                            UpdateSource::from_setting(
+                                                                &view.settings.update_source,
+                                                            )
+                                                            .home(),
+                                                        )
+                                                    })),
                                             )
                                             .child(
                                                 Button::new("set-open-settings")
@@ -1665,13 +1830,21 @@ impl PbixApp {
                 let foreground = cx.theme().foreground;
                 let danger = cx.theme().danger;
 
-                let (phase, checked_at) = weak
+                let (phase, checked_at, source) = weak
                     .upgrade()
                     .map(|app| {
                         let app = app.read(cx);
-                        (app.update.clone(), app.update_checked_at)
+                        (
+                            app.update.clone(),
+                            app.update_checked_at,
+                            UpdateSource::from_setting(&app.settings.update_source),
+                        )
                     })
-                    .unwrap_or((UpdatePhase::Idle, None));
+                    .unwrap_or((
+                        UpdatePhase::Idle,
+                        None,
+                        UpdateSource::Github,
+                    ));
 
                 let retry = |label: &'static str, weak: WeakEntity<PbixApp>| {
                     // 外面再包一层行, 否则按钮会跟着这列拉满卡片宽
@@ -1725,7 +1898,11 @@ impl PbixApp {
                                 .child(format!("已是最新 · {version}")),
                         )
                         .into_any_element(),
-                    UpdatePhase::Available { version, url } => div()
+                    UpdatePhase::Available {
+                        version,
+                        url,
+                        notes,
+                    } => div()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -1734,8 +1911,13 @@ impl PbixApp {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(format!("当前是 v{current}, 下载与安装还没接上")),
+                                .child(format!("当前是 v{current}")),
                         )
+                        .children(if notes.is_empty() {
+                            None
+                        } else {
+                            Some(div().text_xs().text_color(muted).child(notes))
+                        })
                         .child(
                             div().flex().child(
                                 Button::new("update-open-page")
@@ -1755,7 +1937,7 @@ impl PbixApp {
                             div()
                                 .text_xs()
                                 .text_color(muted)
-                                .child("仓库里暂时没有 release, 先按源码自己编"),
+                                .child("这个源上暂时没有 release, 先按源码自己编"),
                         )
                         .into_any_element(),
                     UpdatePhase::Failed { message } => div()
@@ -1839,7 +2021,20 @@ impl PbixApp {
                                     .flex()
                                     .items_baseline()
                                     .justify_between()
-                                    .child(div().text_sm().child("检查更新"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap_2()
+                                            .child(div().text_sm().child("检查更新"))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted)
+                                                    // 从哪个源查的, 得让用户看见, 否则两个地址结果不同会以为坏了
+                                                    .child(source.label()),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
