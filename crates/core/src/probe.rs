@@ -2,9 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Result;
 use crate::container::{self, DataModelForm, EntryInfo};
 use crate::xpress9::{self, ChunkInfo, MultiHeader};
+use crate::Result;
 
 /// 只扫前几个 chunk 就够了: 大文件有上千个 chunk, 全扫要读几个 GB.
 const SCAN_CHUNKS: usize = 8;
@@ -84,29 +84,28 @@ impl ProbeReport {
                     s.push_str(&format!(
                         "  chunk 数     {}{}\n",
                         dm.chunks.len(),
-                        if dm.stopped_early {
-                            "(提前停止)"
-                        } else {
-                            ""
-                        }
+                        if dm.stopped_early { "(提前停止)" } else { "" }
                     ));
                     if let Some(multi) = &dm.multi {
-                        s.push_str(&format!(
-                            "  组头         main={}×{}  prefix={}×{}  chunk 解压上限 {}\n",
-                            multi.main_thread_count,
-                            multi.main_chunks_per_thread,
-                            multi.prefix_thread_count,
-                            multi.prefix_chunks_per_thread,
-                            human_bytes(multi.chunk_uncompressed_size)
-                        ));
-                        s.push_str(&format!("  chunk 总数   约 {}\n", multi.chunk_count()));
-                    } else {
-                        s.push_str(&format!(
-                            "  解压后合计   {}({} 字节)\n",
-                            human_bytes(dm.total_uncompressed),
-                            dm.total_uncompressed
-                        ));
-                    }
+                    s.push_str(&format!(
+                        "  组头         main={}×{}  prefix={}×{}  chunk 解压上限 {}\n",
+                        multi.main_thread_count,
+                        multi.main_chunks_per_thread,
+                        multi.prefix_thread_count,
+                        multi.prefix_chunks_per_thread,
+                        human_bytes(multi.chunk_uncompressed_size)
+                    ));
+                    s.push_str(&format!(
+                        "  chunk 总数   约 {}\n",
+                        multi.chunk_count()
+                    ));
+                } else {
+                    s.push_str(&format!(
+                        "  解压后合计   {}({} 字节)\n",
+                        human_bytes(dm.total_uncompressed),
+                        dm.total_uncompressed
+                    ));
+                }
                     for c in &dm.chunks {
                         s.push_str(&format!(
                             "    #{:<3} uncompressed={:<12} compressed={:<12} magic={} payload={}\n",
@@ -145,9 +144,7 @@ pub fn probe(path: &Path) -> Result<ProbeReport> {
         _ => container::utf16le_prefix_to_string(&prefix),
     };
 
-    let dm_entry = entries
-        .iter()
-        .find(|e| e.name == container::DATAMODEL_ENTRY);
+    let dm_entry = entries.iter().find(|e| e.name == container::DATAMODEL_ENTRY);
 
     let datamodel = dm_entry.map(|entry| {
         let mut info = DataModelInfo {
@@ -163,10 +160,7 @@ pub fn probe(path: &Path) -> Result<ProbeReport> {
             scan_error: None,
         };
 
-        if matches!(
-            form,
-            DataModelForm::XPress9Single | DataModelForm::XPress9Multi
-        ) {
+        if matches!(form, DataModelForm::XPress9Single | DataModelForm::XPress9Multi) {
             let outcome = container::with_datamodel(path, |_size, reader| {
                 xpress9::scan(reader, signature_len, form, SCAN_CHUNKS)
             });

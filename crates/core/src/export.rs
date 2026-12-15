@@ -6,13 +6,13 @@
 //! `.idf` 是段顺序排列的, 这里用游标按需取段, 不预先把整个文件切成结构体.
 
 use std::io::Write;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::abf::Abf;
 use crate::column::{
-    XM_DATA_ID_NULL, decode_segment_ids, next_idf_segment, parse_idfmeta, value_of,
+    decode_segment_ids, next_idf_segment, parse_idfmeta, value_of, XM_DATA_ID_NULL,
 };
 use crate::csv::{CsvOptions, CsvSink};
 use crate::dictionary::{Dictionary, Value};
@@ -89,11 +89,7 @@ impl<'a> ColumnStream<'a> {
                     .into_iter()
                     .next()
                     .ok_or_else(|| Error::Format(format!("ABF 里找不到字典 {name}")))?;
-                // 带上列名: 一张表几十列, 报错只说"字典"没法定位是哪一列
-                Some(
-                    Dictionary::parse(abf.read(data, entry)?)
-                        .map_err(|e| Error::Format(format!("列 {} 的字典: {e}", col.name)))?,
-                )
+                Some(Dictionary::parse(abf.read(data, entry)?)?)
             }
             None => None,
         };

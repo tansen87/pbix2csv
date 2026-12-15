@@ -1,6 +1,6 @@
 //! XPress9 chunk 容器层 + 解压(S1).
 //!
-//! 单线程形态(实测 `testdata/small.pbix`):
+//! 单线程形态(实测 `testdata/small.pbix`): 
 //!
 //! ```text
 //! [0 .. 102)   签名(UTF-16LE "This backup was created using XPress9 compression." + NUL)
@@ -10,7 +10,7 @@
 //! [142 .. ...) 压缩载荷(compressed - 32 字节)
 //! ```
 //!
-//! 多线程形态(实测 `testdata/big.pbix`): 签名之后多了 5 个 u64 头,
+//! 多线程形态(实测 `testdata/big.pbix`): 签名之后多了 5 个 u64 头, 
 //! 再按 group 依次排列 chunk;**同一 group 共享历史窗口, 必须顺序解压**.
 //!
 //! 大文件不能整块读进内存, 所以解压一律走"流式写入 sink", 需要随机访问时
@@ -147,7 +147,7 @@ fn read_one_chunk<R: Read + ?Sized>(reader: &mut R, index: u32) -> Result<Option
         got => {
             return Err(Error::Format(format!(
                 "chunk {index} 头部只读到 {got} 字节, 文件被截断？"
-            )));
+            )))
         }
     }
 

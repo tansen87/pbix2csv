@@ -8,8 +8,8 @@
 //! 最小化/最大化/关闭在 Windows 上由系统的命中测试负责, `on_click` 只是其他平台的兜底.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::Disableable;
@@ -292,10 +292,7 @@ fn pick_assets(json: &serde_json::Value) -> (Option<String>, Option<String>) {
             continue;
         };
         for item in list {
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
             let url = item
                 .get("browser_download_url")
                 .or_else(|| item.get("download_url"))
@@ -729,11 +726,7 @@ impl PbixApp {
         self.settings.include_hidden = value;
         self.settings.save();
         if let Some(table_ix) = self.selected {
-            let width = self
-                .tables
-                .get(table_ix)
-                .map(|t| t.columns.len())
-                .unwrap_or(0);
+            let width = self.tables.get(table_ix).map(|t| t.columns.len()).unwrap_or(0);
             if let Some(flags) = self.choice.get_mut(table_ix) {
                 if flags.len() < width {
                     flags.resize(width, true);
@@ -810,7 +803,7 @@ impl PbixApp {
     }
 
     /// 把导出的各项偏好回到出厂值(主题与更新偏好在别处, 不在这里动),
-    /// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
+/// 顺带把两个输入框里的字也换回来 —— 只改字段的话面板上还显示旧值.
     fn reset_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.quote_all = true;
         self.settings.crlf = true;
@@ -830,10 +823,7 @@ impl PbixApp {
 
     fn open_settings_file(&mut self) {
         if let Some(path) = Settings::path() {
-            let _ = std::process::Command::new("explorer")
-                .arg("/select,")
-                .arg(path)
-                .spawn();
+            let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
         }
     }
 
@@ -1107,8 +1097,7 @@ impl PbixApp {
             self.error = Some("找不到 pbix 所在目录".into());
             self.stage = Stage::Ready;
             self.queue.clear();
-            self.stopwatch
-                .update(cx, |stopwatch, cx| stopwatch.stop(cx));
+            self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
             return;
         };
 
@@ -1164,8 +1153,7 @@ impl PbixApp {
         self.current_table = None;
         self.queue.clear();
         self.queue_pos = 0;
-        self.stopwatch
-            .update(cx, |stopwatch, cx| stopwatch.stop(cx));
+        self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
         if count > 1 {
             self.notice = Some(format!("已导出 {count} 张表, 都在 pbix 同目录"));
         }
@@ -1225,15 +1213,14 @@ impl PbixApp {
         for event in events {
             match event {
                 Event::Opened(tables) => {
-                    self.choice = tables.iter().map(|t| vec![true; t.columns.len()]).collect();
+                    self.choice = tables
+                        .iter()
+                        .map(|t| vec![true; t.columns.len()])
+                        .collect();
                     self.included = vec![true; tables.len()];
                     self.exported = vec![None; tables.len()];
                     self.tables = tables;
-                    self.selected = if self.tables.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    };
+                    self.selected = if self.tables.is_empty() { None } else { Some(0) };
                     self.stage = Stage::Ready;
                     finished = true;
                 }
@@ -1318,8 +1305,7 @@ impl PbixApp {
         if finished {
             self.polling = false;
             self.cancel_requested = false;
-            self.stopwatch
-                .update(cx, |stopwatch, cx| stopwatch.stop(cx));
+            self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
         }
         cx.notify();
         finished
@@ -1344,11 +1330,7 @@ impl PbixApp {
             if self.cancel_requested {
                 format!("正在取消 {name}")
             } else {
-                format!(
-                    "正在导出 {name} · {}/{}",
-                    self.queue_pos + 1,
-                    self.queue.len()
-                )
+                format!("正在导出 {name} · {}/{}", self.queue_pos + 1, self.queue.len())
             }
         } else if let Some(error) = &self.error {
             error.clone()
@@ -1625,11 +1607,7 @@ impl PbixApp {
                                     } else {
                                         IconName::Sun
                                     }))
-                                    .tooltip(if self.dark {
-                                        "切到亮色"
-                                    } else {
-                                        "切到暗色"
-                                    })
+                                    .tooltip(if self.dark { "切到亮色" } else { "切到暗色" })
                                     .on_click(cx.listener(|view, _, _, cx| view.toggle_theme(cx))),
                             ),
                     )
@@ -1881,8 +1859,11 @@ impl PbixApp {
                     )
                     .child(row(
                         "更新源",
-                        source_seg(UpdateSource::from_setting(&self.settings.update_source), cx)
-                            .into_any_element(),
+                        source_seg(
+                            UpdateSource::from_setting(&self.settings.update_source),
+                            cx,
+                        )
+                        .into_any_element(),
                         "国内连 Gitee 更稳; 两个源发的是同一份 release",
                     ))
                     .child(
@@ -1899,10 +1880,10 @@ impl PbixApp {
                                     .items_center()
                                     .justify_between()
                                     .child(
-                                        div().text_xs().text_color(muted).child(format!(
-                                            "pbix2csv v{}",
-                                            env!("CARGO_PKG_VERSION")
-                                        )),
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION"))),
                                     )
                                     .child(
                                         div()
@@ -1942,18 +1923,25 @@ impl PbixApp {
                                     .justify_between()
                                     .gap_2()
                                     .child(
-                                        div().text_xs().text_color(muted).child("改动会自动保存"),
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("改动会自动保存"),
                                     )
                                     .child(
-                                        div().flex_shrink_0().child(
-                                            Button::new("set-reset-defaults")
-                                                .outline()
-                                                .small()
-                                                .label("恢复默认")
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.reset_defaults(window, cx)
-                                                })),
-                                        ),
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(
+                                                Button::new("set-reset-defaults")
+                                                    .outline()
+                                                    .small()
+                                                    .label("恢复默认")
+                                                    .on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            view.reset_defaults(window, cx)
+                                                        },
+                                                    )),
+                                            ),
                                     ),
                             ),
                     ),
@@ -2024,7 +2012,11 @@ impl PbixApp {
                             UpdateSource::from_setting(&app.settings.update_source),
                         )
                     })
-                    .unwrap_or((UpdatePhase::Idle, None, UpdateSource::Github));
+                    .unwrap_or((
+                        UpdatePhase::Idle,
+                        None,
+                        UpdateSource::Github,
+                    ));
 
                 let retry = |label: &'static str, weak: WeakEntity<PbixApp>| {
                     // 外面再包一层行, 否则按钮会跟着这列拉满卡片宽
@@ -2067,8 +2059,16 @@ impl PbixApp {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(Icon::new(IconName::Check).xsmall().text_color(muted))
-                        .child(div().text_sm().child(format!("已是最新 · {version}")))
+                        .child(
+                            Icon::new(IconName::Check)
+                                .xsmall()
+                                .text_color(muted),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .child(format!("已是最新 · {version}")),
+                        )
                         .into_any_element(),
                     UpdatePhase::Available {
                         version,
@@ -2127,19 +2127,17 @@ impl PbixApp {
                                         Button::new("update-open-page")
                                             .outline()
                                             .small()
-                                            .label(if auto {
-                                                "下载页"
-                                            } else {
-                                                "打开下载页"
-                                            })
+                                            .label(if auto { "下载页" } else { "打开下载页" })
                                             .on_click(move |_, _, cx| cx.open_url(&url)),
                                     ),
                             )
-                            .child(div().text_xs().text_color(muted).child(if auto {
-                                "下载后校验 sha256, 装完自动重启到新版本"
-                            } else {
-                                "这个 release 没有安装包附件, 只能手动下载"
-                            }))
+                            .child(
+                                div().text_xs().text_color(muted).child(if auto {
+                                    "下载后校验 sha256, 装完自动重启到新版本"
+                                } else {
+                                    "这个 release 没有安装包附件, 只能手动下载"
+                                }),
+                            )
                             .into_any_element()
                     }
                     UpdatePhase::Downloading => div()
@@ -2423,40 +2421,39 @@ impl PbixApp {
                 let foreground = cx.theme().foreground;
 
                 // 一格选项: 选中的抬成亮面, 未选的只有文字, hover 时浮一下
-                let pill =
-                    |id: &'static str,
-                     label: AnyElement,
-                     on: bool,
-                     action: fn(&mut PbixApp, &mut Context<PbixApp>)| {
-                        let weak = weak.clone();
-                        let mut pill = div()
-                            .id(id)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .h(px(24.))
-                            .px(px(10.))
-                            .rounded(px(6.))
-                            .text_xs()
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                if let Some(app) = weak.upgrade() {
-                                    let _ = app.update(cx, |app, cx| action(app, cx));
-                                }
-                            });
+                let pill = |id: &'static str,
+                            label: AnyElement,
+                            on: bool,
+                            action: fn(&mut PbixApp, &mut Context<PbixApp>)| {
+                    let weak = weak.clone();
+                    let mut pill = div()
+                        .id(id)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h(px(24.))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            if let Some(app) = weak.upgrade() {
+                                let _ = app.update(cx, |app, cx| action(app, cx));
+                            }
+                        });
 
-                        pill = if on {
-                            pill.bg(surface)
-                                .border_1()
-                                .border_color(border)
-                                .text_color(foreground)
-                                .font_weight(FontWeight::MEDIUM)
-                        } else {
-                            pill.text_color(muted)
-                                .hover(move |style| style.bg(surface.opacity(0.55)))
-                        };
-                        pill.child(label).into_any_element()
+                    pill = if on {
+                        pill.bg(surface)
+                            .border_1()
+                            .border_color(border)
+                            .text_color(foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                    } else {
+                        pill.text_color(muted)
+                            .hover(move |style| style.bg(surface.opacity(0.55)))
                     };
+                    pill.child(label).into_any_element()
+                };
 
                 // 分段控件: 一条浅槽里并排放几格, 一眼能看出"这里是几选一"
                 let group = |items: Vec<AnyElement>| {
@@ -2473,7 +2470,10 @@ impl PbixApp {
                 };
 
                 let sym = |text: &'static str| {
-                    div().font_family("Consolas").text_color(muted).child(text)
+                    div()
+                        .font_family("Consolas")
+                        .text_color(muted)
+                        .child(text)
                 };
 
                 let label_two = |sym_text: &'static str, name: &'static str| {
@@ -2549,18 +2549,12 @@ impl PbixApp {
                 let quote_row = row(
                     "引号",
                     group(vec![
-                        pill(
-                            "seg-quote-all",
-                            "全部字段".into_any_element(),
-                            quote_all,
-                            |app, cx| app.set_quote_all(true, cx),
-                        ),
-                        pill(
-                            "seg-quote-min",
-                            "仅必要".into_any_element(),
-                            !quote_all,
-                            |app, cx| app.set_quote_all(false, cx),
-                        ),
+                        pill("seg-quote-all", "全部字段".into_any_element(), quote_all, |app, cx| {
+                            app.set_quote_all(true, cx)
+                        }),
+                        pill("seg-quote-min", "仅必要".into_any_element(), !quote_all, |app, cx| {
+                            app.set_quote_all(false, cx)
+                        }),
                     ])
                     .into_any_element(),
                     "仅必要时只给含分隔符, 换行或引号的字段套双引号",
@@ -2569,12 +2563,9 @@ impl PbixApp {
                 let eol_row = row(
                     "换行",
                     group(vec![
-                        pill(
-                            "seg-eol-crlf",
-                            "CRLF".into_any_element(),
-                            crlf,
-                            |app, cx| app.set_crlf(true, cx),
-                        ),
+                        pill("seg-eol-crlf", "CRLF".into_any_element(), crlf, |app, cx| {
+                            app.set_crlf(true, cx)
+                        }),
                         pill("seg-eol-lf", "LF".into_any_element(), !crlf, |app, cx| {
                             app.set_crlf(false, cx)
                         }),
@@ -2620,11 +2611,7 @@ impl PbixApp {
                         "^" => "尖角号",
                         _ => "逗号",
                     },
-                    if quote_all {
-                        "全部引号"
-                    } else {
-                        "仅必要引号"
-                    },
+                    if quote_all { "全部引号" } else { "仅必要引号" },
                     if crlf { "CRLF" } else { "LF" },
                     if sanitize_space {
                         "字段内换行换空格"
@@ -2714,61 +2701,62 @@ impl PbixApp {
         parts.join(" · ")
     }
 
-    fn render_window_buttons(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_window_buttons(
+        &self,
+        maximized: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let hover = cx.theme().muted;
         // 关闭用红色, 和另外两个区分开; 图标在红底上转成米白, 不然看不见
         let danger = cx.theme().danger;
         let danger_fg = cx.theme().danger_foreground;
 
-        let button =
-            |id: &'static str, icon: IconName, area: WindowControlArea, cx: &mut Context<Self>| {
-                let is_close = matches!(area, WindowControlArea::Close);
-                let (hover_bg, hover_fg) = if is_close {
-                    (danger, danger_fg)
-                } else {
-                    (hover, muted)
-                };
-
-                let mut el = div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(26.))
-                    .h(px(26.))
-                    .rounded(px(6.))
-                    .text_color(muted)
-                    .window_control_area(area)
-                    .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
-                    .child(Icon::new(icon).xsmall());
-
-                el = match area {
-                    WindowControlArea::Min => {
-                        el.on_click(cx.listener(|_, _, window, _| window.minimize_window()))
-                    }
-                    WindowControlArea::Max => {
-                        el.on_click(cx.listener(|_, _, window, _| window.zoom_window()))
-                    }
-                    WindowControlArea::Close => el.on_click(cx.listener(|_, _, window, _| {
-                        window.remove_window();
-                    })),
-                    WindowControlArea::Drag => el,
-                };
-                el
+        let button = |id: &'static str,
+                      icon: IconName,
+                      area: WindowControlArea,
+                      cx: &mut Context<Self>| {
+            let is_close = matches!(area, WindowControlArea::Close);
+            let (hover_bg, hover_fg) = if is_close {
+                (danger, danger_fg)
+            } else {
+                (hover, muted)
             };
+
+            let mut el = div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(6.))
+                .text_color(muted)
+                .window_control_area(area)
+                .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+                .child(Icon::new(icon).xsmall());
+
+            el = match area {
+                WindowControlArea::Min => {
+                    el.on_click(cx.listener(|_, _, window, _| window.minimize_window()))
+                }
+                WindowControlArea::Max => {
+                    el.on_click(cx.listener(|_, _, window, _| window.zoom_window()))
+                }
+                WindowControlArea::Close => el.on_click(cx.listener(|_, _, window, _| {
+                    window.remove_window();
+                })),
+                WindowControlArea::Drag => el,
+            };
+            el
+        };
 
         div()
             .flex()
             .items_center()
             .gap_1()
             .flex_shrink_0()
-            .child(button(
-                "win-min",
-                IconName::Minus,
-                WindowControlArea::Min,
-                cx,
-            ))
+            .child(button("win-min", IconName::Minus, WindowControlArea::Min, cx))
             .child(button(
                 "win-max",
                 if maximized {
@@ -2779,12 +2767,7 @@ impl PbixApp {
                 WindowControlArea::Max,
                 cx,
             ))
-            .child(button(
-                "win-close",
-                IconName::Close,
-                WindowControlArea::Close,
-                cx,
-            ))
+            .child(button("win-close", IconName::Close, WindowControlArea::Close, cx))
     }
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2845,11 +2828,12 @@ impl PbixApp {
                         .text_sm()
                         .child(table.name.clone()),
                 )
-                .child(div().text_xs().text_color(muted).child(format!(
-                    "{} 行 · {} 列",
-                    count(table.rows),
-                    table.columns.len()
-                )));
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{} 行 · {} 列", count(table.rows), table.columns.len())),
+                );
 
             // 导出的那张表在这里留个记号: 什么时候导的、用了多久
             if writing {
@@ -2928,11 +2912,12 @@ impl PbixApp {
                     .h_9()
                     .child(div().text_xs().text_color(muted).child("表"))
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} / {}",
-                        self.included_count(),
-                        self.tables.len()
-                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{} / {}", self.included_count(), self.tables.len())),
+                    )
                     .child(
                         Button::new("tables-all")
                             .ghost()
@@ -2991,9 +2976,7 @@ impl PbixApp {
         let surface = cx.theme().secondary;
 
         let table_ix = self.selected;
-        let visible_all = table_ix
-            .map(|ix| self.visible_columns(ix))
-            .unwrap_or_default();
+        let visible_all = table_ix.map(|ix| self.visible_columns(ix)).unwrap_or_default();
         let total = visible_all.len();
         let picked = self.selected_column_count();
         let can_toggle = self.stage != Stage::Exporting;
@@ -3047,15 +3030,17 @@ impl PbixApp {
             );
         }
 
-        let mut header = header.child(div().flex_1()).child(
-            Checkbox::new("show-hidden")
-                .small()
-                .checked(self.settings.include_hidden)
-                .label("隐藏列")
-                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                    view.toggle_hidden(*checked, cx);
-                })),
-        );
+        let mut header = header
+            .child(div().flex_1())
+            .child(
+                Checkbox::new("show-hidden")
+                    .small()
+                    .checked(self.settings.include_hidden)
+                    .label("隐藏列")
+                    .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                        view.toggle_hidden(*checked, cx);
+                    })),
+            );
 
         if can_toggle && table_ix.is_some() {
             header = header
@@ -3079,12 +3064,7 @@ impl PbixApp {
         for (col_ix, col) in &visible {
             let col_ix = *col_ix;
             let checked = table_ix
-                .and_then(|t| {
-                    self.choice
-                        .get(t)
-                        .and_then(|flags| flags.get(col_ix))
-                        .copied()
-                })
+                .and_then(|t| self.choice.get(t).and_then(|flags| flags.get(col_ix)).copied())
                 .unwrap_or(false);
             let tix = table_ix.unwrap_or(0);
 
@@ -3124,13 +3104,11 @@ impl PbixApp {
                         .text_color(muted)
                         .child(col.ty.clone()),
                 )
-                .child(
-                    div()
-                        .w_8()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(if col.hidden { "隐藏" } else { "" }),
-                );
+                .child(div().w_8().text_xs().text_color(muted).child(if col.hidden {
+                    "隐藏"
+                } else {
+                    ""
+                }));
 
             rows = rows.child(row);
         }
@@ -3141,7 +3119,14 @@ impl PbixApp {
             } else {
                 "选中一张表后在这里挑列"
             };
-            rows = rows.child(div().px_6().py_2().text_sm().text_color(muted).child(text));
+            rows = rows.child(
+                div()
+                    .px_6()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(text),
+            );
         }
 
         div()
@@ -3207,37 +3192,50 @@ impl PbixApp {
         let title = self.toast_title();
         let detail = self.toast_detail();
 
-        let mut body = div().flex().flex_col().gap_2().flex_1().min_w_0().child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(if failed {
-                    div()
-                        .flex_shrink_0()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(cx.theme().danger)
-                        .into_any_element()
-                } else if exporting {
-                    div()
-                        .flex_shrink_0()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(cx.theme().success)
-                        .into_any_element()
-                } else {
-                    Icon::new(IconName::Check)
-                        .xsmall()
-                        .text_color(muted)
-                        .into_any_element()
-                })
-                .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
-                // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
-                .child(self.stopwatch.clone()),
-        );
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if failed {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(cx.theme().danger)
+                            .into_any_element()
+                    } else if exporting {
+                        div()
+                            .flex_shrink_0()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .rounded_full()
+                            .bg(cx.theme().success)
+                            .into_any_element()
+                    } else {
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .text_color(muted)
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(title),
+                    )
+                    // 本次操作的耗时: 导出中逐秒走, 结束后停在最后那个值
+                    .child(self.stopwatch.clone()),
+            );
 
         if exporting {
             // 建流阶段没有行数可算百分比, 走不确定态, 别画一个假的 0%

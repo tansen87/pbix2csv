@@ -1,19 +1,19 @@
-//! ABF 备份层(S2): 把一个解压后的 DataModel 拆成"文件清单 + 数据偏移".
+﻿//! ABF 备份层(S2): 把一个解压后的 DataModel 拆成"文件清单 + 数据偏移".
 //!
-//! 结构依据 `testdata/small.pbix` 实测与公开实现(pbixray, MIT):
+//! 结构依据 `testdata/small.pbix` 实测与公开实现(pbixray, MIT): 
 //!
 //! ```text
 //! [0 .. 74)      BOM + UTF-16LE "STREAM_STORAGE_SIGNATURE_)!@#$%^&*("
 //! [72 .. 72+4096) BackupLogHeader(UTF-16LE XML, 页尾用 \0 补齐)
 //! [m_cbOffsetHeader .. +DataSize) VirtualDirectory(UTF-8 XML, 一串 BackupFile)
-//! [最后一个 BackupFile 的 m_cbOffsetHeader .. +Size) BackupLog(UTF-8 XML,
+//! [最后一个 BackupFile 的 m_cbOffsetHeader .. +Size) BackupLog(UTF-8 XML, 
 //!                                                  含 FileGroups/FileGroup/FileList)
 //! ```
 //!
 //! 文件清单靠 `BackupLog` 的 `StoragePath` 与 `VirtualDirectory` 的 `Path` 对齐.
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::Reader;
 
 use crate::{Error, Result};
 
@@ -135,10 +135,7 @@ impl Abf {
                 };
 
                 let raw_path = file.text("Path").unwrap_or("");
-                let path = raw_path
-                    .strip_prefix(&prefix)
-                    .unwrap_or(raw_path)
-                    .to_string();
+                let path = raw_path.strip_prefix(&prefix).unwrap_or(raw_path).to_string();
 
                 entries.push(AbfEntry {
                     path,
@@ -184,7 +181,7 @@ fn slice(data: &[u8], offset: u64, size: u64) -> Result<&[u8]> {
     })
 }
 
-/// ABF 里三段 XML 的编码并不统一(实测):
+/// ABF 里三段 XML 的编码并不统一(实测): 
 /// - `BackupLogHeader`: UTF-16LE、无 BOM
 /// - `VirtualDirectory` / `BackupLog`: UTF-8
 ///

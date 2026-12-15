@@ -1,6 +1,6 @@
 //! CSV 输出(S7): 引号、转义、换行、列数断言都在这里.
 //!
-//! 规则(见 DESIGN.md 第 4 节):
+//! 规则(见 DESIGN.md 第 4 节): 
 //! - 编码固定 UTF-8 无 BOM;
 //! - 默认全字段加引号(`quote_all`), 任何分隔符冲突都免疫;
 //! - 字段内的 `"` 双写;含 CR / LF / 分隔符时(minimal 模式)强制加引号;
@@ -109,9 +109,9 @@ impl<W: Write> CsvSink<W> {
     fn push_field(&mut self, value: &str) {
         let bytes = value.as_bytes();
         let needs_quote = self.opts.quote_all
-            || bytes
-                .iter()
-                .any(|&c| c == b'"' || c == self.opts.delimiter || c == b'\r' || c == b'\n');
+            || bytes.iter().any(|&c| {
+                c == b'"' || c == self.opts.delimiter || c == b'\r' || c == b'\n'
+            });
 
         if !needs_quote {
             match self.opts.sanitize {

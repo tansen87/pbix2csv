@@ -151,7 +151,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        Command::Abf { file, extract, out } => {
+        Command::Abf {
+            file,
+            extract,
+            out,
+        } => {
             let started = Instant::now();
             let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
             println!(
@@ -239,8 +243,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             if abf.header.apply_compression {
                 return Err(
-                    "这个模型的 ABF 内部又用 xpress8 压缩过(ApplyCompression=true), S3 还没支持"
-                        .into(),
+                    "这个模型的 ABF 内部又用 xpress8 压缩过(ApplyCompression=true), S3 还没支持".into(),
                 );
             }
 
@@ -252,7 +255,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let bytes = abf.read(data.as_slice(), entry)?;
 
             let model = pbix2csv_core::metadata::Model::open(bytes)?;
-            let user_tables: Vec<_> = model.tables.iter().filter(|t| all || !t.system).collect();
+            let user_tables: Vec<_> = model
+                .tables
+                .iter()
+                .filter(|t| all || !t.system)
+                .collect();
 
             println!(
                 "模型      culture={}{}",
@@ -330,7 +337,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             include_hidden,
         } => {
             use pbix2csv_core::csv::{CsvOptions, Sanitize};
-            use pbix2csv_core::export::{ExportOptions, export_table};
+            use pbix2csv_core::export::{export_table, ExportOptions};
 
             let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
             let abf = pbix2csv_core::abf::Abf::parse(data.as_slice())?;
@@ -339,7 +346,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .next()
                 .ok_or("ABF 里没有 metadata.sqlitedb")?;
-            let model = pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
+            let model =
+                pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
 
             let tbl = model
                 .tables
@@ -378,14 +386,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let started = Instant::now();
             let mut last_print = Instant::now();
-            let stats =
-                export_table(
-                    &abf,
-                    data.as_slice(),
-                    tbl,
-                    &opts,
-                    &mut counter,
-                    |event| match event {
+            let stats = export_table(
+                &abf,
+                data.as_slice(),
+                tbl,
+                &opts,
+                &mut counter,
+                |event| {
+                    match event {
                         pbix2csv_core::export::ExportProgress::Preparing {
                             column,
                             columns,
@@ -393,9 +401,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         } => {
                             eprintln!("  准备第 {column}/{columns} 列 {name}(读字典)");
                         }
-                        pbix2csv_core::export::ExportProgress::Writing {
-                            rows, segment, ..
-                        } => {
+                        pbix2csv_core::export::ExportProgress::Writing { rows, segment, .. } => {
                             if last_print.elapsed().as_millis() >= 1000 {
                                 let secs = started.elapsed().as_secs_f64().max(0.001);
                                 eprintln!(
@@ -406,18 +412,15 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                                 last_print = Instant::now();
                             }
                         }
-                    },
-                )?;
+                    }
+                },
+            )?;
             counter.flush()?;
             let total_bytes = bytes_handle.get();
 
             println!("已导出  {}", out.display());
             println!("  行数    {}", stats.rows);
-            println!(
-                "  体积    {}({} 字节)",
-                human_bytes(total_bytes),
-                total_bytes
-            );
+            println!("  体积    {}({} 字节)", human_bytes(total_bytes), total_bytes);
             println!("  段数    {}", stats.segments);
             println!("  建流    {:?}(读字典 / idfmeta)", stats.build_elapsed);
             println!(
@@ -448,7 +451,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .next()
                 .ok_or("ABF 里没有 metadata.sqlitedb")?;
-            let model = pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
+            let model =
+                pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
 
             let tbl = model
                 .tables

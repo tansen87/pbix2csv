@@ -16,11 +16,7 @@ use gpui_kit::*;
 /// 写在同一个 `update` 里等于白写(Peek 那边踩过同一条).
 pub fn apply(cx: &mut App, dark: bool) {
     Theme::change(
-        if dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        },
+        if dark { ThemeMode::Dark } else { ThemeMode::Light },
         None,
         cx,
     );

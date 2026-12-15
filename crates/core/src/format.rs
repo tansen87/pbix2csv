@@ -1,7 +1,7 @@
 //! 类型 → 文本(S6).
 //!
 //! 目前只有日期部分能确定: `.idf` 里日期列存的是数值, 具体是"OLE 日序"还是
-//! "100 纳秒刻度"要等真实样本确认, 所以两种换算都实现好、各自有测试,
+//! "100 纳秒刻度"要等真实样本确认, 所以两种换算都实现好、各自有测试, 
 //! 等拿到带类型的 pbix 再决定接线哪一个.
 
 use crate::dictionary::Value;
@@ -61,7 +61,7 @@ pub fn ticks_to_text(ticks: i64) -> String {
 
 /// Decimal 的存储是"放大 10^4 的整数"(`1234.5678` → `12345678`).
 ///
-/// 输出最短精确形态: 不补尾零, 所以 `12345.6700` 写成 `12345.67`,
+/// 输出最短精确形态: 不补尾零, 所以 `12345.6700` 写成 `12345.67`, 
 /// 而 `0.0001` 保留四位.
 pub fn decimal_text(raw: i64) -> String {
     let neg = raw < 0;
@@ -127,9 +127,15 @@ mod tests {
         assert_eq!(ole_days_to_text(2.0), "1900-01-01 00:00:00");
         assert_eq!(ole_days_to_text(36585.0), "2000-02-29 00:00:00");
         assert_eq!(ole_days_to_text(46024.0), "2026-01-02 00:00:00");
-        assert_eq!(ole_days_to_text(46024.127835648149), "2026-01-02 03:04:05");
+        assert_eq!(
+            ole_days_to_text(46024.127835648149),
+            "2026-01-02 03:04:05"
+        );
         assert_eq!(ole_days_to_text(-693593.0), "0001-01-01 00:00:00");
-        assert_eq!(ole_days_to_text(2958465.999988426), "9999-12-31 23:59:59");
+        assert_eq!(
+            ole_days_to_text(2958465.999988426),
+            "9999-12-31 23:59:59"
+        );
         assert_eq!(
             ole_days_to_text(50424.134814803234),
             "2038-01-19 03:14:07.999"
@@ -140,7 +146,10 @@ mod tests {
     fn ticks_to_text_format() {
         assert_eq!(ticks_to_text(0), "1899-12-30 00:00:00");
         assert_eq!(ticks_to_text(1_728_000_000_000), "1900-01-01 00:00:00");
-        assert_eq!(ticks_to_text(39_764_846_450_000_000), "2026-01-02 03:04:05");
+        assert_eq!(
+            ticks_to_text(39_764_846_450_000_000),
+            "2026-01-02 03:04:05"
+        );
         assert_eq!(
             ticks_to_text(2_556_114_623_990_000_000),
             "9999-12-31 23:59:59"
@@ -193,10 +202,7 @@ mod tests {
             render_value(AmoType::DateTime, Value::Real(46024.127835648149)),
             "2026-01-02 03:04:05"
         );
-        assert_eq!(
-            render_value(AmoType::Decimal, Value::Int(12_345_678)),
-            "1234.5678"
-        );
+        assert_eq!(render_value(AmoType::Decimal, Value::Int(12_345_678)), "1234.5678");
         assert_eq!(render_value(AmoType::String, Value::Text("a,b")), "a,b");
         // 类型和值对不上时不要丢数据
         assert_eq!(render_value(AmoType::Double, Value::Text("x")), "x");
