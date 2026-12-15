@@ -200,7 +200,7 @@ impl Settings {
     }
 }
 
-/// 更新检查的阶段; 下载与安装还没接, 现在到"有新版本 + 打开下载页"为止.
+/// 更新检查 / 安装的阶段.
 #[derive(Clone)]
 enum UpdatePhase {
     Idle,
@@ -210,9 +210,15 @@ enum UpdatePhase {
     },
     Available {
         version: String,
+        /// release 页面, 给"打开下载页"用
         url: String,
         notes: String,
+        /// 安装包和它的 sha256 附件地址; 缺一个就不给自动安装
+        installer: Option<String>,
+        sha256: Option<String>,
     },
+    Downloading,
+    Installing,
     /// 这个源上还没有任何 release
     NoRelease,
     Failed {
@@ -269,6 +275,40 @@ struct Release {
     version: String,
     url: String,
     notes: String,
+    /// 安装包与校验文件; 命名约定 `<名字>-setup.exe` 与同名 `.sha256`
+    installer: Option<String>,
+    sha256: Option<String>,
+}
+
+/// 从 release 的附件列表里挑安装包和 `.sha256`.
+///
+/// GitHub 和 Gitee 的字段名不一样(`browser_download_url` / `download_url`),
+/// 名字都叫 `name`, 所以按名字挑、两种 url 都认.
+fn pick_assets(json: &serde_json::Value) -> (Option<String>, Option<String>) {
+    let mut installer = None;
+    let mut sha = None;
+    for key in ["assets", "attach_files"] {
+        let Some(list) = json.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for item in list {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let url = item
+                .get("browser_download_url")
+                .or_else(|| item.get("download_url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            if url.is_empty() {
+                continue;
+            }
+            if name.ends_with("-setup.exe") {
+                installer = Some(url.to_string());
+            } else if name.ends_with("-setup.exe.sha256") {
+                sha = Some(url.to_string());
+            }
+        }
+    }
+    (installer, sha)
 }
 
 /// 用系统自带的 curl 拉一次 latest release, 不引 HTTP 依赖.
@@ -320,16 +360,95 @@ fn fetch_latest_release(source: UpdateSource) -> Result<Option<Release>, String>
             if version.is_empty() {
                 return Err("返回里没有 tag_name".to_string());
             }
+            let (installer, sha256) = pick_assets(&json);
             Ok(Some(Release {
                 version,
                 url,
                 notes,
+                installer,
+                sha256,
             }))
         }
         "404" => Ok(None),
         "" => Err("没有拿到响应".to_string()),
         other => Err(format!("HTTP {other}")),
     }
+}
+
+/// 安装包下载到哪儿: 用户级缓存, 卸载时一起清掉.
+fn updates_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("pbix2csv")
+        .join("updates")
+}
+
+/// 下载安装包并核对 sha256; 任何一步不对都不装.
+///
+/// 不引 `sha2`, 用系统自带的 `certutil -hashfile` 算, 少一个依赖.
+fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, String> {
+    let dir = updates_dir();
+    std::fs::create_dir_all(&dir).map_err(|err| format!("建目录失败: {err}"))?;
+
+    let name = installer_url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("pbix2csv-setup.exe");
+    let path = dir.join(name);
+
+    let sha_out = std::process::Command::new("curl")
+        .args(["-sSL", "--fail", "-m", "30", "-A", "pbix2csv", sha_url])
+        .output()
+        .map_err(|err| format!("取校验文件失败: {err}"))?;
+    let sha_text = String::from_utf8_lossy(&sha_out.stdout);
+    let expected = sha_text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if expected.len() != 64 {
+        return Err("校验文件内容不是 sha256".to_string());
+    }
+
+    let status = std::process::Command::new("curl")
+        .args([
+            "-sSL",
+            "--fail",
+            "-m",
+            "900",
+            "-A",
+            "pbix2csv",
+            "-o",
+            &path.to_string_lossy(),
+            installer_url,
+        ])
+        .status()
+        .map_err(|err| format!("下载失败: {err}"))?;
+    if !status.success() {
+        return Err("下载中断或地址失效".to_string());
+    }
+
+    let hash_out = std::process::Command::new("certutil")
+        .args(["-hashfile", &path.to_string_lossy(), "SHA256"])
+        .output()
+        .map_err(|err| format!("算摘要失败: {err}"))?;
+    let hash_text = String::from_utf8_lossy(&hash_out.stdout);
+    let got: String = hash_text
+        .lines()
+        .nth(1)
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    if got != expected {
+        let _ = std::fs::remove_file(&path);
+        return Err("校验不一致, 已删除下载的文件".to_string());
+    }
+    Ok(path)
 }
 
 /// 发布说明只留前几行: 卡片只有 288 宽, 一整篇 changelog 会把它撑爆.
@@ -737,6 +856,8 @@ impl PbixApp {
                         version: release.version,
                         url: release.url,
                         notes: notes_preview(&release.notes),
+                        installer: release.installer,
+                        sha256: release.sha256,
                     }
                 } else {
                     UpdatePhase::Latest {
@@ -748,6 +869,42 @@ impl PbixApp {
             Err(message) => UpdatePhase::Failed { message },
         };
         cx.notify();
+    }
+
+    /// 下载安装包 → 校验 sha256 → 静默跑安装器 → 退出.
+    ///
+    /// 安装器是 per-user 的(不要 UAC), 静默时它自己在 `.onInit` 里把旧进程 taskkill,
+    /// 所以这里只需要发起、然后立刻退出, 别跟它抢文件锁.
+    fn start_install(&mut self, installer: String, sha256: String, cx: &mut Context<Self>) {
+        self.update = UpdatePhase::Downloading;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { download_and_verify(&installer, &sha256) })
+                .await;
+
+            match outcome {
+                Ok(path) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.update = UpdatePhase::Installing;
+                        cx.notify();
+                    });
+                    // 安装器接手, 应用退出; 装完由用户在开始菜单里重新打开
+                    let _ = std::process::Command::new(&path).arg("/S").spawn();
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                }
+                Err(message) => {
+                    let _ = this.update(cx, |app, cx| {
+                        app.update = UpdatePhase::Failed {
+                            message: format!("下载失败: {message}"),
+                        };
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn choose_file(&mut self, cx: &mut Context<Self>) {
@@ -1902,31 +2059,85 @@ impl PbixApp {
                         version,
                         url,
                         notes,
-                    } => div()
+                        installer,
+                        sha256,
+                    } => {
+                        // 安装包和校验文件都齐了才给"下载并安装", 缺一个就只留下载页
+                        let install_button = match (installer, sha256) {
+                            (Some(installer), Some(sha)) => {
+                                let weak_install = weak.clone();
+                                Some(
+                                    Button::new("update-install")
+                                        .primary()
+                                        .small()
+                                        .label("下载并安装")
+                                        .on_click(move |_, _, cx| {
+                                            if let Some(app) = weak_install.upgrade() {
+                                                let installer = installer.clone();
+                                                let sha = sha.clone();
+                                                let _ = app.update(cx, |app, cx| {
+                                                    app.start_install(installer, sha, cx)
+                                                });
+                                            }
+                                        }),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let auto = install_button.is_some();
+
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(div().text_sm().child(format!("有新版本 {version}")))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("当前是 v{current}")),
+                            )
+                            .children(if notes.is_empty() {
+                                None
+                            } else {
+                                Some(div().text_xs().text_color(muted).child(notes))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(install_button)
+                                    .child(
+                                        Button::new("update-open-page")
+                                            .outline()
+                                            .small()
+                                            .label(if auto { "下载页" } else { "打开下载页" })
+                                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                                    ),
+                            )
+                            .child(
+                                div().text_xs().text_color(muted).child(if auto {
+                                    "下载后校验 sha256, 装完自动重启到新版本"
+                                } else {
+                                    "这个 release 没有安装包附件, 只能手动下载"
+                                }),
+                            )
+                            .into_any_element()
+                    }
+                    UpdatePhase::Downloading => div()
                         .flex()
-                        .flex_col()
+                        .items_center()
                         .gap_2()
-                        .child(div().text_sm().child(format!("有新版本 {version}")))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("当前是 v{current}")),
-                        )
-                        .children(if notes.is_empty() {
-                            None
-                        } else {
-                            Some(div().text_xs().text_color(muted).child(notes))
-                        })
-                        .child(
-                            div().flex().child(
-                                Button::new("update-open-page")
-                                    .primary()
-                                    .small()
-                                    .label("打开下载页")
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            ),
-                        )
+                        .child(Progress::new("update-download").loading(true))
+                        .child(div().text_sm().child("正在下载安装包…"))
+                        .into_any_element(),
+                    UpdatePhase::Installing => div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Progress::new("update-install-progress").loading(true))
+                        .child(div().text_sm().child("正在安装, 应用随后退出"))
                         .into_any_element(),
                     UpdatePhase::NoRelease => div()
                         .flex()

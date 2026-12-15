@@ -1,0 +1,120 @@
+name: Release
+
+# 打一个 `v*` 标签就是发版: 校验版本号、测试、构建、装 NSIS 打包、算 sha256、
+# 发 GitHub Release, 再镜像到 Gitee. 应用里的"下载并安装"只认 release 里
+# `*-setup.exe` 和同名 `.sha256` 两个附件.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号, 不带前缀 v(例如 0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析版本号
+        shell: pwsh
+        run: |
+          $version = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}"
+          } else {
+            $env:GITHUB_REF_NAME -replace '^v', ''
+          }
+          if (-not $version) { throw "必须给一个版本号" }
+
+          $cargo = (Select-String -Path "crates\gui\Cargo.toml" `
+            -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          if ($cargo -ne $version) {
+            throw "crates/gui/Cargo.toml 是 $cargo, 标签却是 $version; 先改版本号再打标签."
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 测试
+        run: cargo test -p pbix2csv-core --locked
+
+      - name: 构建
+        run: cargo build --release -p pbix2csv-gui --locked
+
+      - name: 装 NSIS 并打包
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          & "${env:ProgramFiles(x86)}\NSIS\makensis.exe" "/DVERSION=$env:VERSION" "installer\pbix2csv.nsi"
+          if (-not (Test-Path "installer\pbix2csv_${env:VERSION}_x64-setup.exe")) {
+            throw "安装包没有生成"
+          }
+
+      - name: 算 sha256
+        shell: pwsh
+        run: |
+          $installer = "installer\pbix2csv_${env:VERSION}_x64-setup.exe"
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          # 格式与 `sha256sum` 一致: 第一位是摘要, 应用只取第一段
+          [IO.File]::WriteAllText(
+            "$installer.sha256",
+            "$hash  $(Split-Path $installer -Leaf)`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 发布 GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v$env:VERSION" `
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe" `
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256" `
+            --repo "tansen87/pbix2csv" `
+            --title "pbix2csv $env:VERSION" `
+            --generate-notes
+
+      # 镜像一份到 Gitee: 国内直连 GitHub 的下载经常断, 应用里可以选源.
+      # 需要仓库 secret `GITEE_TOKEN`; 没有就跳过, 不让 GitHub 那边的发布失败.
+      - name: 镜像到 Gitee
+        shell: pwsh
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+        run: |
+          if (-not $env:GITEE_TOKEN) {
+            Write-Host "没有 GITEE_TOKEN, 跳过 Gitee 镜像"
+            exit 0
+          }
+          $api = "https://gitee.com/api/v5/repos/tansen87/pbix2csv"
+          $tag = "v$env:VERSION"
+          $body = @{ access_token = $env:GITEE_TOKEN; tag_name = $tag; name = "pbix2csv $env:VERSION"; target_commitish = "master"; body = "见 GitHub Release" }
+
+          $existing = $null
+          try {
+            $existing = Invoke-RestMethod -Uri "$api/releases/tags/$tag" -Method Get -ErrorAction Stop
+          } catch {
+            Write-Host "Gitee 上还没有 $tag, 新建一个"
+          }
+
+          if ($existing) {
+            $release = Invoke-RestMethod -Uri "$api/releases/$($existing.id)" -Method Patch -Body $body -ErrorAction Stop
+          } else {
+            $release = Invoke-RestMethod -Uri "$api/releases" -Method Post -Body $body -ErrorAction Stop
+          }
+          Write-Host "Gitee release id = $($release.id)"
+
+          foreach ($file in @(
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe",
+            "installer\pbix2csv_${env:VERSION}_x64-setup.exe.sha256"
+          )) {
+            Invoke-RestMethod -Uri "$api/releases/$($release.id)/attach_files" -Method Post `
+              -Form @{ access_token = $env:GITEE_TOKEN; file = Get-Item $file } -ErrorAction Stop
+            Write-Host "已上传 $(Split-Path $file -Leaf)"
+          }

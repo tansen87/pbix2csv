@@ -994,3 +994,13 @@ main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_s
 两边都是公开仓库, 匿名读即可; 返回的 `tag_name` / `html_url` / `body` 字段名一致, 所以一个解析函数吃两个源. 404 一律当"这个源还没发过版本", 不混进"检查失败". 卡片标题旁会标出当前源(检查更新 **GitHub**), 否则两个地址给出不同结果时会被当成 bug. 卡片正文除了版本号, 还带发布说明的前四行(`notes_preview`, 多于四行补一个省略号), 以及 `打开下载页`.
 
 版本号还是 `crates/gui/Cargo.toml` 的 `0.1.0`, 打 `v0.1.0` 标签推上去就是第一个 release 的起点; 下载与安装(Peek 那套 latest.json + minisign + NSIS)仍未接, 现在到"看到新版本 → 去下载页"为止.
+
+### 10.26 安装包与自动安装
+
+发版产物从"一个 exe"变成 NSIS 安装包 + 同名 `.sha256`, 走 `installer/pbix2csv.nsi` 与 `.github/workflows/release.yml`(推 `v*` 标签触发).
+
+安装器是 **per-user**(`$LOCALAPPDATA\Programs\pbix2csv`, `RequestExecutionLevel user`), 所以应用内可以把安装器直接拉起来, 不需要 UAC. 静默安装(`/S`)时 `.onInit` 先 `taskkill /IM pbix2csv-gui.exe`, 等 800ms 让文件锁释放再覆盖 —— 否则 `File` 会失败留下半装状态; 装完再 `Exec` 新 exe, 用户不用去开始菜单找.
+
+应用侧:`fetch_latest_release` 解析附件(`pick_assets`), 按名字认 `<名字>-setup.exe` 与同名 `.sha256`, 两个都在才给"下载并安装"; 下载到 `%LOCALAPPDATA%\pbix2csv\updates`, 用系统自带 `certutil -hashfile` 算摘要核对(不引 `sha2`), 不一致直接删文件并报错, 一致才 `/S` 跑安装器然后退出. `UpdatePhase` 因此多了 `Downloading` / `Installing` 两态.
+
+Gitee 镜像在同一次 workflow 里做: 建/更 release, 再 `attach_files` 传同样两个附件; 需要仓库 secret `GITEE_TOKEN`, 没配就跳过这一步, 不让 GitHub 那边的发布失败. 不写 `latest.json` —— 应用直接按附件名找, 省掉"清单里的 URL 指向哪个源"这个问题.
