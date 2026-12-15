@@ -1172,16 +1172,16 @@ impl PbixApp {
                                     .tooltip("设置(还没做)"),
                             )
                             .child(self.render_update_trigger(cx))
-                            // 亮暗切换: 图标显示"将要切到的那一档", 亮色时是月亮
+                            // 图标显示"当前是哪一档": 亮色太阳, 暗色月亮
                             .child(
                                 Button::new("toggle-theme")
                                     .ghost()
                                     .small()
                                     .text_color(muted)
                                     .icon(Icon::new(if self.dark {
-                                        IconName::Sun
-                                    } else {
                                         IconName::Moon
+                                    } else {
+                                        IconName::Sun
                                     }))
                                     .tooltip(if self.dark { "切到亮色" } else { "切到暗色" })
                                     .on_click(cx.listener(|view, _, _, cx| view.toggle_theme(cx))),

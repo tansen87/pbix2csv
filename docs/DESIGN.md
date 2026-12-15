@@ -672,7 +672,9 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取�
 2. **只改字段带不动按钮**: 组件的 `Button::primary` 读的是 `theme.tokens.button_primary`, tooltip 读 `theme.tokens.popover`, 而注册主题里这些 token 是显式值, 不回落. 所以设完字段之后还要把 `tokens.{primary*, button_primary*, danger*, button_danger*, background, secondary, popover, muted, border, foreground, muted_foreground, selection}` 一起对齐, 否则出现"底色换了但按钮还是旧的墨黑";
 3. **开窗会再冲一次色**: `gpui-kit` 建窗时按系统外观重载注册主题, 所以 `main` 里在 `open_window` 之后要再 `palette::apply(cx, dark)` 一遍, 否则记住的暗色启动后仍是亮色.
 
-标题栏 `检查更新` 右边加了主题按钮(`⚙ ⟳ ☾/☀`): 图标显示"将要切到的那一档"(亮色时是月亮), tooltip 是 `切到暗色/切到亮色`, 点击走 `toggle_theme`: 改 `dark` 字段 → 存 `settings.dark` → `palette::apply` → `cx.notify()`. 启动时 `main` 先读一次 `app::initial_dark()` 铺好色再开窗, 避免第一帧闪白.
+标题栏 `检查更新` 右边加了主题按钮(`⚙ ⟳ ☀/☾`): 图标显示**当前**是哪一档(亮色太阳, 暗色月亮), tooltip 写的是要做的动作(`切到暗色/切到亮色`), 点击走 `toggle_theme`: 改 `dark` 字段 → 存 `settings.dark` → `palette::apply` → `cx.notify()`. 启动时 `main` 先读一次 `app::initial_dark()` 铺好色再开窗, 避免第一帧闪白.
+
+进度条也归到墨青: 它读的是 `theme.tokens.progress_bar`, 和按钮那个 `button_primary` 一样不跟着字段走, 在对齐 token 的那一段里显式写成 `primary`.
 
 **已知小问题**: 暗色下 tooltip 仍是浅底深字(读的是注册主题的 popover token, 上面的对齐没盖住它). 浅底提示在深色界面里能看清, 先留着; 真要改得在 `Theme::edit` 之后单独再写一次 token, 或者自己画 tooltip.
 

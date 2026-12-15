@@ -125,6 +125,8 @@ pub fn apply(cx: &mut App, dark: bool) {
         theme.tokens.button_primary_hover = primary_hover.into();
         theme.tokens.button_primary_active = primary_active.into();
         theme.tokens.button_primary_foreground = primary_fg.into();
+        // 进度条自己一个 token, 不跟着 primary 走
+        theme.tokens.progress_bar = primary.into();
         theme.tokens.danger = danger.into();
         theme.tokens.button_danger = danger.into();
         theme.tokens.button_danger_hover = danger_hover.into();
