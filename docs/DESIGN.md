@@ -965,3 +965,11 @@ main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_s
 底部"关于"一行是版本号(`env!("CARGO_PKG_VERSION")`)加两个入口: `打开仓库`(`cx.open_url` 到 GitHub) 和 `打开设置文件`(`explorer /select, settings.json`); 右下角 `恢复 CSV 默认` 把引号/换行/分隔符/字段内换行/空值占位一次性复位, 不动界面和更新偏好.
 
 新增的三个设置字段(`prefix` / `auto_open_folder` / `auto_check_update`)都带 `serde` 默认值, 老 `settings.json` 不用迁移.
+
+### 10.23 自动检查更新: 每天最多一次
+
+`Settings.update_checked_on` 存一个本地日期(`2026-12-15`), 启动时只有 `!= today_stamp()` 才查; 查完(不管成败, 含手动查)都把今天写进去并落盘, 所以一天里反复开关窗口也只碰一次 GitHub.
+
+日期用 `GetLocalTime` 取**本地**日历, 不是"距上次 24 小时" —— 早上开机就该查得到, 而不是等到昨天那个时刻; 非 Windows 走 `SystemTime` + civil-from-days 折算.
+
+实测(debug 的 stderr 打了探针): 把 `update_checked_on` 清空启动, 探针 `stored="" today=2026-12-15`, 之后 `settings.json` 里被写成 `2026-12-15`; 再启动一次探针 `stored="2026-12-15" today=2026-12-15`, 门就没放开.

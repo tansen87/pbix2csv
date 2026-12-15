@@ -74,6 +74,9 @@ struct Settings {
     /// 启动时静默查一次有没有新版本
     #[serde(default = "default_true")]
     auto_check_update: bool,
+    /// 上次自动检查的日期(`2026-12-15`), 用来做"每天最多查一次"
+    #[serde(default)]
+    update_checked_on: String,
 }
 
 fn default_prefix() -> String {
@@ -98,7 +101,42 @@ impl Default for Settings {
             prefix: default_prefix(),
             auto_open_folder: false,
             auto_check_update: true,
+            update_checked_on: String::new(),
         }
+    }
+}
+
+/// 今天的本地日期, 形如 `2026-12-15`.
+///
+/// "每天只查一次"按本地日历算, 不是"距上次 24 小时"——早上开机就该查得到.
+fn today_stamp() -> String {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        // SAFETY: GetLocalTime 只写一个调用方提供的 SYSTEMTIME, 没有别的副作用.
+        let t = unsafe { GetLocalTime() };
+        return format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        // Howard Hinnant 的 civil_from_days: 把"1970 起的第几天"换成公历
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!("{y:04}-{m:02}-{d:02}")
     }
 }
 
@@ -391,8 +429,8 @@ impl PbixApp {
             column_scroll: ScrollHandle::new(),
             _window_closed: window_closed,
         };
-        // 开了"启动时自动检查"就先静默查一次, 结果留在卡片里, 不打扰
-        if app.settings.auto_check_update {
+        // 开了"启动时自动检查"就先静默查一次; 同一天只查一次, 别每次开窗都去烦 GitHub
+        if app.settings.auto_check_update && app.settings.update_checked_on != today_stamp() {
             app.start_update_check(cx);
         }
         app
@@ -583,6 +621,9 @@ impl PbixApp {
         cx: &mut Context<Self>,
     ) {
         self.update_checked_at = Some(Instant::now());
+        // 手动查也算"今天查过了": 自动检查不该在同一天再补一次
+        self.settings.update_checked_on = today_stamp();
+        self.settings.save();
         self.update = match result {
             Ok(Some(release)) => {
                 if is_newer(&release.version, env!("CARGO_PKG_VERSION")) {
@@ -1472,7 +1513,7 @@ impl PbixApp {
                             .child(
                                 Checkbox::new("set-auto-update")
                                     .checked(self.settings.auto_check_update)
-                                    .label("启动时自动检查更新")
+                                    .label("启动时自动检查更新, 每天一次")
                                     .on_click(cx.listener(|view, value: &bool, _, cx| {
                                         view.set_auto_check_update(*value, cx)
                                     })),
