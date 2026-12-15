@@ -1368,7 +1368,13 @@ impl PbixApp {
                             .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
                     ),
             )
-            .child(self.render_table_pane(cx))
+            // 还没打开文件时左边不该有"表 / 0 0 / 全选"这一条 —— 空列表没有意义,
+            // 只有标题行的那几个图标是全局的, 一直留着
+            .children(if self.file.is_some() {
+                Some(self.render_table_pane(cx))
+            } else {
+                None
+            })
     }
 
     /// 屏幕正中那一个设置窗口.

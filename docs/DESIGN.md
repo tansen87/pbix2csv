@@ -975,3 +975,7 @@ main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_s
 日期用 `GetLocalTime` 取**本地**日历, 不是"距上次 24 小时" —— 早上开机就该查得到, 而不是等到昨天那个时刻; 非 Windows 走 `SystemTime` + civil-from-days 折算.
 
 实测(debug 的 stderr 打了探针): 把 `update_checked_on` 清空启动, 探针 `stored="" today=2026-12-15`, 之后 `settings.json` 里被写成 `2026-12-15`; 再启动一次探针 `stored="2026-12-15" today=2026-12-15`, 门就没放开.
+
+### 10.24 空态不显示表列表
+
+没打开文件时左卡片只留标题行那排图标(设置 / 检查更新 / 主题 / 打开), `表 0 / 0 全选 全不选` 和空列表整块不渲染 —— 一个空列表没有可操作的东西, 留着只是噪音. 门开在 `render_left_card`: `self.file.is_some()` 才挂 `render_table_pane`; `file` 在 `load()` 一开始就被赋值, 所以"正在读取"那条仍然能看到.
