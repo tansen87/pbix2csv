@@ -2649,7 +2649,11 @@ impl PbixApp {
                         ),
                     ])
                     .into_any_element(),
-                    "双写是标准的转义方式; 换成下划线给不认 \"\" 的下游, 换了就还原不回来",
+                    if quote_to_underscore {
+                        "将字段内双引号替换为下划线"
+                    } else {
+                        "字段内双引号按标准写法输出"
+                    },
                 );
 
                 let eol_row = row(
