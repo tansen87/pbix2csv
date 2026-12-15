@@ -1447,7 +1447,7 @@ impl PbixApp {
             })
     }
 
-    /// 标题行里的导出按钮, 紧挨着"CSV 怎么写出来"那个设置按钮的右边.
+    /// 标题行里的导出按钮, 紧挨着"CSV 导出规则"那个设置按钮的右边.
     ///
     /// 平时是"导出", 导出中原地变"取消"; 进度不在这里, 交给底部提示条.
     fn render_export_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1554,7 +1554,7 @@ impl PbixApp {
                             ),
                     )
                     .child(self.render_export_settings(cx))
-                    // 导出紧挨在"CSV 怎么写出来"右边, 再往右才是窗口按钮
+                    // 导出紧挨在"CSV 导出规则"右边, 再往右才是窗口按钮
                     .child(self.render_export_action(cx))
                     .child(self.render_window_buttons(maximized, cx)),
             )
@@ -1583,7 +1583,7 @@ impl PbixApp {
                     .ghost()
                     .xsmall()
                     .label(summary)
-                    .tooltip("CSV 怎么写出来"),
+                    .tooltip("CSV 导出规则"),
             )
             .content(move |_, _, cx| {
                 let muted = cx.theme().muted_foreground;
@@ -2428,6 +2428,23 @@ impl PbixApp {
             );
         }
 
+        // 导出结果就在 pbix 同目录, 给一个直达入口; 放在 × 左边, 不抢关闭的位置
+        let open_folder = self
+            .file
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .map(|dir| {
+                Button::new("toast-open-folder")
+                    .ghost()
+                    .small()
+                    .label("打开文件夹")
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        // explorer 打开目录, 失败也不值得打扰用户
+                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    }))
+            });
+
         let close = div()
             .id("toast-close")
             .flex_shrink_0()
@@ -2486,6 +2503,7 @@ impl PbixApp {
                             .px_4()
                             .py_3()
                             .child(body)
+                            .children(open_folder)
                             .child(close),
                     ),
             )
