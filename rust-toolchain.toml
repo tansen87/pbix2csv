@@ -1,4 +1,4 @@
 ﻿[toolchain]
-# gpui 0.3 用到 std 里较新的 API（DropGuard、str::trim_prefix），
-# 需要 1.100 这一档的 stable；低于它的工具链会报 E0658。
+# gpui 0.3 用到 std 里较新的 API(DropGuard、str::trim_prefix), 
+# 需要 1.100 这一档的 stable;低于它的工具链会报 E0658.
 channel = "stable"

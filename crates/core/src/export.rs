@@ -1,9 +1,9 @@
-//! 流式导出（S7）：按 VertiPaq 段推进，一边解码一边写 CSV。
+//! 流式导出(S7): 按 VertiPaq 段推进, 一边解码一边写 CSV.
 //!
-//! 关键约束：**一次只持有一个段的所有列**。段大小由引擎决定（大样本约 2 MiB
-//! 解压后百万行量级），所以峰值内存与表总行数无关。
+//! 关键约束: **一次只持有一个段的所有列**.段大小由引擎决定(大样本约 2 MiB
+//! 解压后百万行量级), 所以峰值内存与表总行数无关.
 //!
-//! `.idf` 是段顺序排列的，这里用游标按需取段，不预先把整个文件切成结构体。
+//! `.idf` 是段顺序排列的, 这里用游标按需取段, 不预先把整个文件切成结构体.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,21 +22,21 @@ use crate::{Error, Result};
 
 #[derive(Debug, Clone, Default)]
 pub struct ExportOptions {
-    /// 只导这些列；None 表示全部可见列
+    /// 只导这些列;None 表示全部可见列
     pub columns: Option<Vec<String>>,
     /// 最多导多少行
     pub limit: Option<u64>,
     /// 连隐藏列一起导
     pub include_hidden: bool,
-    /// 置位后在下个段边界停下；已经写出的部分留给调用方处理（通常是删掉）
+    /// 置位后在下个段边界停下;已经写出的部分留给调用方处理(通常是删掉)
     pub cancel: Option<Arc<AtomicBool>>,
     pub csv: CsvOptions,
 }
 
-/// 导出过程中的一次进度回调。
+/// 导出过程中的一次进度回调.
 ///
 /// 分两段: 先**建流**(每列读字典、解析 idfmeta, 大表上这一步能占十几秒到几十秒),
-/// 再**写行**。之前只报写行, 建流那段时间界面上什么都不会变, 看起来像卡死。
+/// 再**写行**.之前只报写行, 建流那段时间界面上什么都不会变, 看起来像卡死.
 #[derive(Debug, Clone)]
 pub enum ExportProgress {
     /// 正在准备第 `column` 列(共 `columns` 列)
@@ -57,15 +57,15 @@ pub enum ExportProgress {
 pub struct ExportStats {
     pub rows: u64,
     pub segments: usize,
-    /// 因为取消而提前结束；此时 CSV 是不完整的
+    /// 因为取消而提前结束;此时 CSV 是不完整的
     pub cancelled: bool,
-    /// 建流（读字典、解析 idfmeta）耗时
+    /// 建流(读字典、解析 idfmeta)耗时
     pub build_elapsed: Duration,
     /// 真正的解码 + 写盘耗时
     pub elapsed: Duration,
 }
 
-/// 一个分区的顺序游标。
+/// 一个分区的顺序游标.
 struct PartCursor<'a> {
     idf: &'a [u8],
     pos: usize,
@@ -96,7 +96,7 @@ impl<'a> ColumnStream<'a> {
 
         if col.data_files.is_empty() || col.meta_files.is_empty() {
             return Err(Error::Format(format!(
-                "列 {} 没有 .idf/.idfmeta（可能是计算列或空列）",
+                "列 {} 没有 .idf/.idfmeta(可能是计算列或空列)",
                 col.name
             )));
         }
@@ -136,7 +136,7 @@ impl<'a> ColumnStream<'a> {
         self.parts.iter().map(|p| p.metas.len()).sum()
     }
 
-    /// 解下一段；走到末尾返回 None。
+    /// 解下一段;走到末尾返回 None.
     fn next_segment(&mut self) -> Result<Option<Vec<Option<String>>>> {
         loop {
             if self.cur_part >= self.parts.len() {
@@ -183,9 +183,9 @@ impl<'a> ColumnStream<'a> {
     }
 }
 
-/// 把一张表流式写成 CSV。
+/// 把一张表流式写成 CSV.
 ///
-/// `progress` 在建流阶段每列调用一次、写行阶段每个段边界调用一次。
+/// `progress` 在建流阶段每列调用一次、写行阶段每个段边界调用一次.
 pub fn export_table<W: Write>(
     abf: &Abf,
     data: &[u8],
@@ -211,7 +211,7 @@ pub fn export_table<W: Write>(
     }
     if wanted.is_empty() {
         return Err(Error::Format(format!(
-            "表 {} 没有可导出的列（检查 --columns / --include-hidden）",
+            "表 {} 没有可导出的列(检查 --columns / --include-hidden)",
             table.name
         )));
     }
@@ -223,7 +223,7 @@ pub fn export_table<W: Write>(
         }
     }
 
-    // 2) 建流（读字典可能很慢, 所以逐列检查取消, 别让用户等到全部解完）
+    // 2) 建流(读字典可能很慢, 所以逐列检查取消, 别让用户等到全部解完)
     let mut streams: Vec<ColumnStream> = Vec::with_capacity(wanted.len());
     for (ix, col) in wanted.iter().enumerate() {
         if let Some(flag) = &opts.cancel {
@@ -245,12 +245,12 @@ pub fn export_table<W: Write>(
         streams.push(ColumnStream::build(abf, data, col)?);
     }
 
-    // 3) 段数必须一致，否则行会错位
+    // 3) 段数必须一致, 否则行会错位
     let seg_count = streams[0].segment_count();
     for s in &streams[1..] {
         if s.segment_count() != seg_count {
             return Err(Error::Format(format!(
-                "表的列段数不一致：{} 有 {} 段，{} 有 {} 段",
+                "表的列段数不一致: {} 有 {} 段, {} 有 {} 段",
                 streams[0].col.name,
                 seg_count,
                 s.col.name,
@@ -290,7 +290,7 @@ pub fn export_table<W: Write>(
         for v in &segment[1..] {
             if v.len() != seg_rows {
                 return Err(Error::Format(format!(
-                    "段 {s} 的行数不一致：{} 行 vs {} 行",
+                    "段 {s} 的行数不一致: {} 行 vs {} 行",
                     seg_rows,
                     v.len()
                 )));

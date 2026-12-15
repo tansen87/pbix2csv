@@ -19,7 +19,7 @@ use crate::{Error, Result};
 
 const HEADER_OFFSET: usize = 72;
 const HEADER_PAGE: usize = 0x1000;
-/// 头部固定占满第一页；签名占了前 72 字节, 所以 XML 部分是 4024 字节.
+/// 头部固定占满第一页;签名占了前 72 字节, 所以 XML 部分是 4024 字节.
 const HEADER_LEN: usize = HEADER_PAGE - HEADER_OFFSET;
 
 #[derive(Debug, Clone, Default)]

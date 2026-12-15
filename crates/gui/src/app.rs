@@ -1,11 +1,11 @@
-//! 主界面。
+//! 主界面.
 //!
-//! 一个窗口做一件事: 选 pbix → 选表与列 → 导出。所有耗时操作都交给 `worker` 线程,
-//! 这里只维护阶段状态和要显示的内容。
+//! 一个窗口做一件事: 选 pbix → 选表与列 → 导出.所有耗时操作都交给 `worker` 线程,
+//! 这里只维护阶段状态和要显示的内容.
 //!
 //! 标题栏是自己画的(36px): 系统标题栏用 `appears_transparent` 关掉,
 //! 左边字标、中间是拖拽区、右边三个窗口按钮各挂一个 `WindowControlArea`,
-//! 最小化/最大化/关闭在 Windows 上由系统的命中测试负责, `on_click` 只是其他平台的兜底。
+//! 最小化/最大化/关闭在 Windows 上由系统的命中测试负责, `on_click` 只是其他平台的兜底.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +44,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 跨会话记住的东西。路径存不了时静默跳过, 不让它影响主流程。
+/// 跨会话记住的东西.路径存不了时静默跳过, 不让它影响主流程.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
     last_dir: Option<PathBuf>,
@@ -132,7 +132,7 @@ pub struct PbixApp {
     /// 建流阶段: 正在准备第几列(共几列)、列名; None 表示已经在写行了
     preparing: Option<(usize, usize, String)>,
     error: Option<String>,
-    /// 一次性提示（例如"已取消"），下次操作时清掉
+    /// 一次性提示(例如"已取消"), 下次操作时清掉
     notice: Option<String>,
     cancel: Arc<AtomicBool>,
     cancel_requested: bool,
@@ -348,7 +348,7 @@ impl PbixApp {
         cx.notify();
     }
 
-    /// 这张表要导出的列名; 空的说明一列都没勾。
+    /// 这张表要导出的列名; 空的说明一列都没勾.
     fn columns_of(&self, table_ix: usize) -> Vec<String> {
         self.visible_columns(table_ix)
             .into_iter()
@@ -376,7 +376,7 @@ impl PbixApp {
         self.included.iter().filter(|on| **on).count()
     }
 
-    /// 勾选/取消一张表。
+    /// 勾选/取消一张表.
     fn toggle_table(&mut self, table_ix: usize, value: bool, cx: &mut Context<Self>) {
         if let Some(slot) = self.included.get_mut(table_ix) {
             *slot = value;
@@ -394,7 +394,7 @@ impl PbixApp {
         cx.notify();
     }
 
-    /// 导出所有勾选的表: 不弹路径框, 直接写到 pbix 同目录的 `p2c_表名.csv`。
+    /// 导出所有勾选的表: 不弹路径框, 直接写到 pbix 同目录的 `p2c_表名.csv`.
     fn export_included(&mut self, cx: &mut Context<Self>) {
         if self.stage == Stage::Exporting || self.stage == Stage::Loading {
             return;
@@ -454,7 +454,7 @@ impl PbixApp {
         cx.notify();
     }
 
-    /// 把队列里的下一张表交给后台线程; 队列空了就收尾。
+    /// 把队列里的下一张表交给后台线程; 队列空了就收尾.
     fn start_next(&mut self, cx: &mut Context<Self>) {
         let Some(&table_ix) = self.queue.get(self.queue_pos) else {
             self.finish_batch(cx);
@@ -519,7 +519,7 @@ impl PbixApp {
         self.queue_pos = 0;
         self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
         if count > 1 {
-            self.notice = Some(format!("已导出 {count} 张表，都在 pbix 同目录"));
+            self.notice = Some(format!("已导出 {count} 张表, 都在 pbix 同目录"));
         }
         // 结束也留着, 用户点 × 才走
         self.toast_open = true;
@@ -535,7 +535,7 @@ impl PbixApp {
         cx.notify();
     }
 
-    /// 80ms 一次把后台事件搬到主线程; 收到终态事件后退出。
+    /// 80ms 一次把后台事件搬到主线程; 收到终态事件后退出.
     fn start_polling(&mut self, cx: &mut Context<Self>) {
         if self.polling {
             return;
@@ -613,7 +613,7 @@ impl PbixApp {
                         self.rows_done = 0;
                         self.stage = Stage::Ready;
                         self.error = None;
-                        self.notice = Some("已取消，未完成的文件已删除".into());
+                        self.notice = Some("已取消, 未完成的文件已删除".into());
                         self.queue.clear();
                         self.queue_pos = 0;
                         self.current_table = None;
@@ -642,11 +642,11 @@ impl PbixApp {
                 Event::Failed { stage, message } => {
                     let left = self.queue.len().saturating_sub(self.queue_pos + 1);
                     let suffix = if left > 0 {
-                        format!("（还有 {left} 张表没导出）")
+                        format!("(还有 {left} 张表没导出)")
                     } else {
                         String::new()
                     };
-                    self.error = Some(format!("{stage}失败：{message}{suffix}"));
+                    self.error = Some(format!("{stage}失败: {message}{suffix}"));
                     self.stage = if self.tables.is_empty() {
                         Stage::Empty
                     } else {
@@ -676,7 +676,7 @@ impl PbixApp {
         (self.rows_done as f64 / self.rows_total as f64 * 100.) as f32
     }
 
-    /// 提示条第一行: 一句话说清现在在干什么。空字符串表示没什么可提示的。
+    /// 提示条第一行: 一句话说清现在在干什么.空字符串表示没什么可提示的.
     fn toast_title(&self) -> String {
         if self.stage == Stage::Exporting {
             let name = self
@@ -705,7 +705,7 @@ impl PbixApp {
         }
     }
 
-    /// 提示条第二行, 只在导出中有内容: 建流报列, 写行报行数。
+    /// 提示条第二行, 只在导出中有内容: 建流报列, 写行报行数.
     fn toast_detail(&self) -> String {
         if self.stage != Stage::Exporting {
             return String::new();
@@ -715,7 +715,7 @@ impl PbixApp {
             if col_name.is_empty() {
                 format!("正在准备第 {column}/{columns} 列")
             } else {
-                format!("正在准备第 {column}/{columns} 列 {col_name}（读字典、段索引）")
+                format!("正在准备第 {column}/{columns} 列 {col_name}")
             }
         } else if self.segments == 0 {
             format!("{} / {} 行", count(self.rows_done), count(self.rows_total))
@@ -731,14 +731,14 @@ impl PbixApp {
     }
 }
 
-/// 列行渲染用的轻量快照。
+/// 列行渲染用的轻量快照.
 struct ColumnRow {
     name: String,
     ty: String,
     hidden: bool,
 }
 
-/// 本次操作的耗时（解析 / 导出），不是程序开了多久。
+/// 本次操作的耗时(解析 / 导出), 不是程序开了多久.
 ///
 /// 解析完成或导出结束后就停住, 显示最后那次用了多久; 下一次操作开始时重新计时.
 /// 单独一个实体: 每秒的重绘只落在这一小块上, 不会带着上千行的列清单一起重排.
@@ -834,9 +834,9 @@ impl Render for Stopwatch {
     }
 }
 
-/// 浮层里的一档选择: 单选点 + 名称 + 一句人话解释。
+/// 浮层里的一档选择: 单选点 + 名称 + 一句人话解释.
 ///
-/// 解释是必须的 —— 只有"全部 / 仅必要"两个词, 用户不知道它影响的是引号。
+/// 解释是必须的 —— 只有"全部 / 仅必要"两个词, 用户不知道它影响的是引号.
 fn option_row(
     id: &'static str,
     title: &'static str,
@@ -874,7 +874,7 @@ fn option_row(
         )
 }
 
-/// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时。
+/// 高位为 0 就不写那个字段: 59 秒内只写秒, 满 60 秒才带分, 满 60 分才带时.
 fn format_uptime(elapsed: Duration) -> String {
     let total = elapsed.as_secs();
     let (hours, minutes, seconds) = (total / 3600, (total % 3600) / 60, total % 60);
@@ -928,7 +928,7 @@ impl Render for PbixApp {
 }
 
 impl PbixApp {
-    /// 左边那张卡片: 字标 + 打开文件的图标, 下面是表列表。
+    /// 左边那张卡片: 字标 + 打开文件的图标, 下面是表列表.
     fn render_left_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = cx.theme().secondary;
         let border = cx.theme().border;
@@ -978,22 +978,39 @@ impl PbixApp {
                     } else {
                         div().into_any_element()
                     })
-                    .child(
-                        Button::new("choose-file")
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .tooltip("打开 .pbix")
-                            .disabled(busy)
-                            .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
-                    ),
+                    // 打开文件用和窗口三键同一套画法: 26×26 方框 + `Icon::xsmall()`,
+                    // 这样字号、盒子和右边那三个键完全一致(Button 的图标会跟着按钮尺寸走,
+                    // 还会用正文色, 看起来比窗口键大一档)
+                    .child({
+                        let muted = cx.theme().muted_foreground;
+                        let hover = cx.theme().muted;
+                        div()
+                            .id("choose-file")
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded(px(6.))
+                            .text_color(if busy { muted.opacity(0.4) } else { muted })
+                            .hover(move |style| style.bg(hover))
+                            .aria_label("打开 .pbix")
+                            .child(Icon::new(IconName::FolderOpen).xsmall())
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let busy = matches!(view.stage, Stage::Loading | Stage::Exporting);
+                                if !busy {
+                                    view.choose_file(cx);
+                                }
+                            }))
+                    }),
             )
             .child(self.render_table_pane(cx))
     }
 
-    /// 标题行里的导出按钮, 紧挨着"CSV 怎么写出来"那个设置按钮的右边。
+    /// 标题行里的导出按钮, 紧挨着"CSV 怎么写出来"那个设置按钮的右边.
     ///
-    /// 平时是"导出", 导出中原地变"取消"; 进度不在这里, 交给底部提示条。
+    /// 平时是"导出", 导出中原地变"取消"; 进度不在这里, 交给底部提示条.
     fn render_export_action(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let exporting = self.stage == Stage::Exporting;
 
@@ -1033,7 +1050,7 @@ impl PbixApp {
         }
     }
 
-    /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条。
+    /// 右边那张卡片: 路径 + 导出设置 + 三个窗口按钮, 下面是列清单和状态条.
     fn render_right_card(&self, maximized: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = cx.theme().secondary;
         let border = cx.theme().border;
@@ -1042,7 +1059,7 @@ impl PbixApp {
 
         let path_text = match &self.file {
             Some(path) => path.display().to_string(),
-            None => "未选择文件".into(),
+            None => "未选择文件, 点击左侧打开 .pbix 文件".into(),
         };
 
         let body = if self.file.is_none() {
@@ -1105,10 +1122,10 @@ impl PbixApp {
             .child(body)
     }
 
-    /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`。
+    /// 标题栏右侧那一个按钮, 直接把当前设置说成人话: `全部引号 · CRLF`.
     ///
     /// 点开是三项带解释的选择, 因为 `引号 全部` 这种写法看不出它是个开关,
-    /// 也看不出另一档是什么。
+    /// 也看不出另一档是什么.
     fn render_export_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let quote_all = self.settings.quote_all;
         let crlf = self.settings.crlf;
@@ -1150,7 +1167,7 @@ impl PbixApp {
                             .child(option_row(
                                 "opt-quote-all",
                                 "全部字段",
-                                "每个字段都套引号，最保险",
+                                "每个字段都套引号, 最保险",
                                 quote_all,
                                 true,
                                 PbixApp::set_quote_all,
@@ -1161,7 +1178,7 @@ impl PbixApp {
                             .child(option_row(
                                 "opt-quote-min",
                                 "仅必要",
-                                "含逗号、换行、引号的字段才套，文件更小",
+                                "含逗号、换行、引号的字段才套, 文件更小",
                                 !quote_all,
                                 false,
                                 PbixApp::set_quote_all,
@@ -1179,7 +1196,7 @@ impl PbixApp {
                             .child(option_row(
                                 "opt-eol-crlf",
                                 "CRLF",
-                                "Windows 与 Excel 的默认换行",
+                                "Windows 的默认换行",
                                 crlf,
                                 true,
                                 PbixApp::set_crlf,
@@ -1190,7 +1207,7 @@ impl PbixApp {
                             .child(option_row(
                                 "opt-eol-lf",
                                 "LF",
-                                "Unix 换行，同样内容少一个字节",
+                                "Unix 换行",
                                 !crlf,
                                 false,
                                 PbixApp::set_crlf,
@@ -1210,7 +1227,7 @@ impl PbixApp {
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child("空白单元格写成这段文字，留空就什么都不写"),
+                                    .child("空白单元格写成这段文字, 留空就什么都不写"),
                             ),
                     )
             })
@@ -1317,7 +1334,6 @@ impl PbixApp {
             .gap_3()
             .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(muted.opacity(0.06)))
             .child(div().text_base().child("拖入 .pbix 文件"))
-            .child(div().text_sm().text_color(muted).child("只解析本地文件，不上传"))
             .child(
                 div().pt_2().child(
                     Button::new("choose-file-empty")
@@ -1338,7 +1354,7 @@ impl PbixApp {
             list = list.child(div().px_3().py_2().text_sm().text_color(muted).child(
                 match self.stage {
                     Stage::Loading => "正在读取",
-                    Stage::Empty => "还没有打开文件",
+                    Stage::Empty => "",
                     _ => "没有可导出的表",
                 },
             ));
@@ -1669,7 +1685,7 @@ impl PbixApp {
             )
     }
 
-    /// 底部居中的提示条: 进度、结果、失败都落在这里, 只有点 × 才关。
+    /// 底部居中的提示条: 进度、结果、失败都落在这里, 只有点 × 才关.
     fn render_toast(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let surface = cx.theme().popover;
         let border = cx.theme().border;
@@ -1846,7 +1862,7 @@ fn bytes(value: u64) -> String {
     }
 }
 
-/// 表名里可能有 `/` `:` 这类不能进文件名的字符。
+/// 表名里可能有 `/` `:` 这类不能进文件名的字符.
 fn safe_file_stem(name: &str) -> String {
     name.chars()
         .map(|ch| match ch {

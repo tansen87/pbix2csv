@@ -1,7 +1,7 @@
 # pbix2csv 设计方案: 直读 .pbix 导出 CSV
 
 > 状态: v2 设计稿(路线定型: **不连 Power BI Desktop 引擎, 直接解析 .pbix 文件**)
-> 目标: 本地 .pbix → 每张表一个严格正确的 CSV；快、稳、可脚本化.
+> 目标: 本地 .pbix → 每张表一个严格正确的 CSV;快、稳、可脚本化.
 > 上一版(多路线评估 + DaxStudio 慢的源码分析)见 `docs/archive/v1-路线评估与DaxStudio现状分析.md`.
 
 ---
@@ -52,21 +52,21 @@
 
 用 `zip` crate 打开, 遍历条目, 重点 `DataModel`(其余 `Report/Layout`、`Metadata`、`DataMashup`、`Settings`、`SecurityBindings`、`Version` 只做展示/诊断).
 
-注意: `DataModel` 可能是 STORED(无压缩)也可能是 DEFLATE；**不要先整体解到内存**, 用流式读取前 102 字节判形态, 再决定后续路径.
+注意: `DataModel` 可能是 STORED(无压缩)也可能是 DEFLATE;**不要先整体解到内存**, 用流式读取前 102 字节判形态, 再决定后续路径.
 
 ### 3.2 形态识别
 
 读前 102 字节, 命中第 2 节三个签名之一.三者终点相同(ABF), 只是前处理不同: 
 
-- A: 直接当 ABF 解析；
-- B/C: 先过 XPress9 解压, 再当 ABF 解析；C 在 chunk 流前面多一段"块数/块大小"头部, 适合并行解码.
+- A: 直接当 ABF 解析;
+- B/C: 先过 XPress9 解压, 再当 ABF 解析;C 在 chunk 流前面多一段"块数/块大小"头部, 适合并行解码.
 
 ### 3.3 XPress9 解压(**全项目最大未知, 先做 spike**)
 
 已知的容器结构: 
 
 - 每个 chunk: `uncompressed_size: u32 LE | compressed_size: u32 LE | node`
-- node 前 32 字节是 XPress9 头: magic `0x4e86d72a`、原始大小、编码大小、Huffman 表标志位、会话签名、块索引、CRC32；之后才是压缩载荷.
+- node 前 32 字节是 XPress9 头: magic `0x4e86d72a`、原始大小、编码大小、Huffman 表标志位、会话签名、块索引、CRC32;之后才是压缩载荷.
 
 未确认的部分: 载荷到底是 MS-XCA 的 LZ77(社区资料倾向于"XPress9 是 MS-XCA LZ77 外面套了两字段的封装")还是带独立 Huffman 表的变体.
 
@@ -81,9 +81,9 @@ Rust 侧可先试 `ms-compress`(实现了 XPRESS / LZNT1), 能覆盖就不用自
 
 ### 3.4 ABF 层
 
-- `BackupLogHeader` 固定在 offset 72, 长 4 KB, 给出虚拟目录的偏移与长度；
-- `VirtualDirectory`: 条目化的路径/大小/偏移；
-- `BackupLog`: XML 清单, 按 `StoragePath` 与虚拟目录对齐；
+- `BackupLogHeader` 固定在 offset 72, 长 4 KB, 给出虚拟目录的偏移与长度;
+- `VirtualDirectory`: 条目化的路径/大小/偏移;
+- `BackupLog`: XML 清单, 按 `StoragePath` 与虚拟目录对齐;
 - 三者对齐后得到文件日志: `(Path, FileName, StoragePath, Size, OffsetHeader)`, 每条对应工作区里一个真实文件.
 
 实现上不要真的落盘展开(几十 GB 的模型会炸盘), 用"虚拟只读文件系统": 一个 `trait Vfs { fn open(&self, entry) -> impl Read }`, 直接按偏移切片读, `.idf` 的随机访问也不需要临时文件.
@@ -91,7 +91,7 @@ Rust 侧可先试 `ms-compress`(实现了 XPRESS / LZNT1), 能覆盖就不用自
 ### 3.5 工作区布局
 
 - `metadata.sqlitedb`: 普通 SQLite 文件, `rusqlite`(bundled feature)直接打开, 无需展开到磁盘——可以把它也做成 VFS 上的内存/流式读取.
-- 表目录 `<Table> (<TableID>).tbl` 下按分区/列分子目录；列存储是四个文件: `.dictionary`(字典, Huffman 压缩)、`.hidx`(哈希索引)、`.idf`(实际数据段)、`.idfmeta`(段元数据).
+- 表目录 `<Table> (<TableID>).tbl` 下按分区/列分子目录;列存储是四个文件: `.dictionary`(字典, Huffman 压缩)、`.hidx`(哈希索引)、`.idf`(实际数据段)、`.idfmeta`(段元数据).
 
 ### 3.6 元数据(sqlitedb)
 
@@ -110,10 +110,10 @@ Rust 侧可先试 `ms-compress`(实现了 XPRESS / LZNT1), 能覆盖就不用自
 
 每列的数据在若干 segment 里(segment 是 VertiPaq 的压缩单元, 通常 ≤100 万行): 
 
-1. 读 `.idfmeta` 拿到 segment 清单与每段的位宽/偏移；
-2. 解 `.idf` 载荷: **Hybrid RLE + bit packing**(游程 + 定宽/变宽位打包)；
+1. 读 `.idfmeta` 拿到 segment 清单与每段的位宽/偏移;
+2. 解 `.idf` 载荷: **Hybrid RLE + bit packing**(游程 + 定宽/变宽位打包);
 3. 把解出的内部 ID 映射成值: 
-   - 有字典的列(字符串、高基数字典列): 查 `.dictionary`(Huffman 压缩, 需先整表解出)；
+   - 有字典的列(字符串、高基数字典列): 查 `.dictionary`(Huffman 压缩, 需先整表解出);
    - 值编码列(数值/日期): 按位宽与缩放还原.
 4. 按存储类型转成文本(对外统一是 string, 规则见 3.8).
 
@@ -127,7 +127,7 @@ Rust 侧可先试 `ms-compress`(实现了 XPRESS / LZNT1), 能覆盖就不用自
 
 | 层 | 要类型吗 | 说明 |
 |---|---|---|
-| 解码(内部 ID → 值) | **要** | Decimal 是缩放整数, 不知道 scale 就会少 4 位小数；DateTime 是刻度不是原值；String 必须查字典 |
+| 解码(内部 ID → 值) | **要** | Decimal 是缩放整数, 不知道 scale 就会少 4 位小数;DateTime 是刻度不是原值;String 必须查字典 |
 | 输出(值 → 文本) | **要, 但只有一种** | 每种存储类型转成它最自然、最无歧义的文本, 不再提供格式开关 |
 
 所以 3.7 的解码完整保留, 3.8 只规定"转成什么文本".规则全部是固定不变式, 绝不跟 locale 走: 
@@ -136,14 +136,14 @@ Rust 侧可先试 `ms-compress`(实现了 XPRESS / LZNT1), 能覆盖就不用自
 |---|---|---|
 | String | 原样 UTF-8 | 空串与 NULL 都落成空字段 |
 | Int64 | 十进制整数 | 无千分位、无前导零、负数用 `-` |
-| Decimal | 定点小数 | 小数点固定 `.`, 按列 scale 保留尾零(`1.5000`)；`--trim-zeros` 去掉 |
+| Decimal | 定点小数 | 小数点固定 `.`, 按列 scale 保留尾零(`1.5000`);`--trim-zeros` 去掉 |
 | Currency | 定点小数(4 位) | 同上 |
 | Double | 最短往返表示 | 走 `ryu`, 不输出科学计数法 |
 | Boolean | `true` / `false` | `--bool 1/0` 可切 |
-| DateTime | `yyyy-MM-dd HH:mm:ss` | `--datetime iso` 切 `T` 分隔；不带时区 |
+| DateTime | `yyyy-MM-dd HH:mm:ss` | `--datetime iso` 切 `T` 分隔;不带时区 |
 | Binary | 空 + 告警 | `--binary base64` 可开 |
 
-空值策略要显式: 默认写空字段(`a,,c`)；`--null-text NULL` 可写占位符.开了 `--quote all` 时空值会呈现为 `""`, 与裸空字段在标准解析器里等价——要在下游区分 NULL 和空串, 就靠 `--null-text`.
+空值策略要显式: 默认写空字段(`a,,c`);`--null-text NULL` 可写占位符.开了 `--quote all` 时空值会呈现为 `""`, 与裸空字段在标准解析器里等价——要在下游区分 NULL 和空串, 就靠 `--null-text`.
 
 **代价要提前说清**: 全文本意味着类型判断全部推到下游.pandas / DuckDB 读 CSV 会自动推断, 但推断规则不保证是你要的(`""` 和裸空字段都变 NaN, 纯数字串会变 int/float, `20240101` 可能被当整数).要确定类型, 就在读入时显式指定 dtype, 别靠推断——这也是"CSV 无类型"的固有成本, 不是实现缺陷.
 
@@ -206,7 +206,7 @@ for segment in table.segments:          # 通常 100 万行/段
 
 ### 4.3 两道校验
 
-1. **逐行列数断言**: `cells.len() == ncols`, 不匹配立即中断, 把原始行 dump 到 `<file>.bad.log`, 绝不静默错位；
+1. **逐行列数断言**: `cells.len() == ncols`, 不匹配立即中断, 把原始行 dump 到 `<file>.bad.log`, 绝不静默错位;
 2. **`--verify`**: 写完后重新真解析一遍 CSV(正确处理引号内换行), 核对每行列数与总行数 == 引擎侧行数.
 
 ### 4.4 writer
@@ -283,8 +283,8 @@ pbix2csv export model.pbix -o out/
 
 格式工作最大的风险是"看起来对".三层对拍, 每层都必须过: 
 
-1. **行数**: `list` 报的行数 == Desktop 里 `EVALUATE ROW("c", COUNTROWS('T'))`；
-2. **值集合**: Rust 导出与 `pbixray`(Python, 同一份格式的成熟实现)按文本逐值比对(两边都按 3.8 的规则转换成同一文本), 按行多重集比较(因为行序不同)；
+1. **行数**: `list` 报的行数 == Desktop 里 `EVALUATE ROW("c", COUNTROWS('T'))`;
+2. **值集合**: Rust 导出与 `pbixray`(Python, 同一份格式的成熟实现)按文本逐值比对(两边都按 3.8 的规则转换成同一文本), 按行多重集比较(因为行序不同);
 3. **抽样人工**: 随机 50 行 × 全部列, 与 Desktop 网格肉眼对, 重点看 DateTime / Currency / 负数 / 空值 / 含引号与换行的字符串.
 
 建议把 1、2 做成一个 `tests/parity.rs`(`#[ignore]` 的手工测试), 任何解码改动都跑一遍.
@@ -296,43 +296,43 @@ pbix2csv export model.pbix -o out/
 | 阶段 | 内容 | 估时 | 完成判据 |
 |---|---|---|---|
 | **S0 探针** | 开 ZIP、识别三种形态、XPress9 chunk 结构 | 0.5 天 | ✅ 已完成: `pbix2csv probe` |
-| **S1 XPress9** | 移植 C 参考实现(`xpress9-python`, MIT)+ 容器扫描；单/多线程两种形态 | 2–4 天 | ✅ 已完成: `pbix2csv extract` |
+| **S1 XPress9** | 移植 C 参考实现(`xpress9-python`, MIT)+ 容器扫描;单/多线程两种形态 | 2–4 天 | ✅ 已完成: `pbix2csv extract` |
 | **S2 ABF** | 虚拟目录 + BackupLog 对齐 + 文件清单 | 1–2 天 | ✅ 已完成: `pbix2csv abf` |
 | **S3 元数据** | 表/列/分区/存储映射(sqlitedb) | 2 天 | ✅ 已完成: `pbix2csv list` |
-| **S4 数值列** | `.idfmeta` + `.idf`(Hybrid RLE + 位打包)，值编码 `(id + BaseId) / Magnitude` | 3 天 | ✅ 已完成：`pbix2csv col`，与源 CSV 对拍一致 |
-| **S5 字符串列** | 字典(Huffman)+ `.hidx` | 2–3 天 | ✅ 已完成：`pbix2csv col`，12 列全部与源 CSV 一致 |
-| **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | ✅ 已完成：`s6_types.pbix` 22 列 110 格，仅 20 处差异且全部可解释（见 11.8） |
-| **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | ✅ 已完成：1.52 亿行导出 92 秒，行数精确一致 |
+| **S4 数值列** | `.idfmeta` + `.idf`(Hybrid RLE + 位打包), 值编码 `(id + BaseId) / Magnitude` | 3 天 | ✅ 已完成: `pbix2csv col`, 与源 CSV 对拍一致 |
+| **S5 字符串列** | 字典(Huffman)+ `.hidx` | 2–3 天 | ✅ 已完成: `pbix2csv col`, 12 列全部与源 CSV 一致 |
+| **S6 文本化** | DateTime / bool / 空值 / 尾零与精度的文本规则 | 1 天 | ✅ 已完成: `s6_types.pbix` 22 列 110 格, 仅 20 处差异且全部可解释(见 11.8) |
+| **S7 CSV + 校验** | writer、断言、`--verify`、预设 | 2 天 | ✅ 已完成: 1.52 亿行导出 92 秒, 行数精确一致 |
 | **S8 工程化** | 多表、并发、进度、manifest、错误信息 | 2–3 天 | 一个目录里 20 个 pbix 批量跑完不中断 |
-| **S9 GUI** | gpui-kit 壳: 选文件 → 选表 → 进度 → 结果 | 3–5 天 | ✅ 已完成：单窗口, 后台线程导出, 与 CLI 输出逐字节一致 |
+| **S9 GUI** | gpui-kit 壳: 选文件 → 选表 → 进度 → 结果 | 3–5 天 | ✅ 已完成: 单窗口, 后台线程导出, 与 CLI 输出逐字节一致 |
 
-合计 **4–5.5 周**(单人, 熟悉 Rust 与 GPUI).S1 若 oracle 不通要 +3~5 天；S9 可以随时穿插做(core 稳定后就能接 GUI).
+合计 **4–5.5 周**(单人, 熟悉 Rust 与 GPUI).S1 若 oracle 不通要 +3~5 天;S9 可以随时穿插做(core 稳定后就能接 GUI).
 
-**建议的推进节奏**: S0 → S1 立刻做, 这两步能把"这事能不能成"彻底确认；S2–S4 做完就有一个"能导出数值列"的可演示版本, 可以拿去验证性能假设；S5 是工作量与风险的第二高点.
+**建议的推进节奏**: S0 → S1 立刻做, 这两步能把"这事能不能成"彻底确认;S2–S4 做完就有一个"能导出数值列"的可演示版本, 可以拿去验证性能假设;S5 是工作量与风险的第二高点.
 
 ---
 
 ## 8. 风险与未知
 
 1. **XPress9 是最大未知**.缓解: oracle 先行、纯 Rust 后补、Windows API 兜底.
-2. **Huffman 字典格式**未公开文档, 需按 node 头标志位实现或用现成内核；这是 S5 的主要风险.
+2. **Huffman 字典格式**未公开文档, 需按 node 头标志位实现或用现成内核;这是 S5 的主要风险.
 3. **类型细节**(DateTime 存储形态、Currency 缩放、Decimal 精度、空值表示)必须靠对拍定, 不要凭经验写.
 4. **行序 ≠ 原序**: VertiPaq 为提升 RLE 压缩会重排行.需要在 README 明确写出来, 否则会被当成 bug.若要稳定顺序, 可加 `--order-by` 做外部排序(多一遍 IO).
-5. **多分区**: 增量刷新的表有多个分区, 按存储序拼接；段边界与分区边界不重合时注意行数校验.
+5. **多分区**: 增量刷新的表有多个分区, 按存储序拼接;段边界与分区边界不重合时注意行数校验.
 6. **新版 PBIX 的 V3 大模型格式**可能改 `DataModel` 布局, 需要版本探测 + 明确报错, 不要静默出错.
 7. **加密/受保护/带敏感度标签的文件**读不了 → 明确报"不支持", 别抛晦涩错误.
 8. **DirectQuery 模型**: 本地没有数据, 只能导出"空表", `list` 阶段就该提示.
 9. **RLS 被绕过**: 见第 1 节, CLI 要有提示.
-10. **格式知识来自社区逆向**(pbixray 等公开资料), 不要复制其代码；只用行为与文档做参考, 实现独立写.
+10. **格式知识来自社区逆向**(pbixray 等公开资料), 不要复制其代码;只用行为与文档做参考, 实现独立写.
 11. **全文本输出的固有损失**: CSV 没有类型, 所有列都按字符串落地, 下游要自己转.pandas / DuckDB 会自动推断, 但 `""` 和裸空字段都变 NaN、纯数字串会变数值、`20240101` 可能被当整数——需要确定类型就读入时显式指定 dtype.真要保留类型就直接出 parquet.
 
 ---
 
 ## 9. 不做的事
 
-- 不跑 DAX、不评估 measure、不做 RLS 求值；
-- 不写 pbix、不改模型、不刷新；
-- 不做服务端 / 多人共享的导出服务(RLS 被绕过, 见第 1 节)；
+- 不跑 DAX、不评估 measure、不做 RLS 求值;
+- 不写 pbix、不改模型、不刷新;
+- 不做服务端 / 多人共享的导出服务(RLS 被绕过, 见第 1 节);
 - 不做云端 XMLA(那是另一个产品, 见 archive 里的 v1).
 
 ---
@@ -345,7 +345,7 @@ core 必须与 UI 完全解耦, CLI 和 GUI 都只是薄壳:
 
 ```
 pbix2csv/                  # workspace
-├── crates/core/           # 解析 + CSV 写出 + 进度事件；不依赖 gpui, 不依赖 async 运行时
+├── crates/core/           # 解析 + CSV 写出 + 进度事件;不依赖 gpui, 不依赖 async 运行时
 ├── crates/cli/            # clap 薄壳
 └── crates/gui/            # gpui-kit 应用
     Cargo.toml  →  gpui-kit = "1.0"
@@ -359,9 +359,9 @@ pbix2csv/                  # workspace
 
 GPUI 的渲染与事件在一条线程上, **任何解析/解码都不能在这里跑**, 否则窗口直接卡死.约定: 
 
-- core 暴露同步的 `export_table(..., &mut FnMut(rows, segs))`, 不引入 tokio；
-- GUI 开一条 **std 线程**跑解析与导出, 事件走 `mpsc::channel`; 主线程用 `cx.spawn` + 80 ms `timer` 轮询取事件；
-- **不用 `background_executor`**: 它要求 `Send`, 而 `AbfData`/`Model` 是 mmap + SQLite 临时文件, 跨线程搬不干净; 更重要的是线程里常驻已加载的模型, "先看表再导出"不用重复解压 2.2 GB；
+- core 暴露同步的 `export_table(..., &mut FnMut(rows, segs))`, 不引入 tokio;
+- GUI 开一条 **std 线程**跑解析与导出, 事件走 `mpsc::channel`; 主线程用 `cx.spawn` + 80 ms `timer` 轮询取事件;
+- **不用 `background_executor`**: 它要求 `Send`, 而 `AbfData`/`Model` 是 mmap + SQLite 临时文件, 跨线程搬不干净; 更重要的是线程里常驻已加载的模型, "先看表再导出"不用重复解压 2.2 GB;
 - 事件不逐行发, 只在**段边界**发(一段 1,048,576 行), 天然节流.
 
 ```
@@ -369,16 +369,16 @@ GPUI 的渲染与事件在一条线程上, **任何解析/解码都不能在这�
       | TableDone { name, rows, elapsed } | Done(总耗时) | Failed(msg)
 ```
 
-取消: core 持 `Arc<AtomicBool>`, 每个 segment 边界检查一次；GUI 点取消即置位, 等后台 JoinHandle 收尾(不要强杀, 保证 `.part` 文件与 manifest 一致).
+取消: core 持 `Arc<AtomicBool>`, 每个 segment 边界检查一次;GUI 点取消即置位, 等后台 JoinHandle 收尾(不要强杀, 保证 `.part` 文件与 manifest 一致).
 
 ### 10.3 界面
 
 单窗口, 四段式, 避免多级弹窗: 
 
 1. **顶部**: 拖入区.`on_drop` 接 `ExternalPaths`, 也支持"选择文件".顺手展示文件大小、是否 DirectQuery(是就直接提示"本地无数据").
-2. **中部左侧**: 表列表(虚拟滚动 + 搜索框)；勾选表后右侧列出列, 可勾掉不想导的列.
-3. **中部右侧**: 导出选项.编码固定 UTF-8 不出现；只留引号档(默认 all)、EOL、`sanitize`、空值占位、是否含隐藏列、线程数.**默认值就要能直接点"导出"**, 不要逼用户先理解概念.
-4. **底部**: 进度条 + `12,345,678 行 / 340 MB / 82 MB/s` + 取消按钮；完成后变成"打开目录".
+2. **中部左侧**: 表列表(虚拟滚动 + 搜索框);勾选表后右侧列出列, 可勾掉不想导的列.
+3. **中部右侧**: 导出选项.编码固定 UTF-8 不出现;只留引号档(默认 all)、EOL、`sanitize`、空值占位、是否含隐藏列、线程数.**默认值就要能直接点"导出"**, 不要逼用户先理解概念.
+4. **底部**: 进度条 + `12,345,678 行 / 340 MB / 82 MB/s` + 取消按钮;完成后变成"打开目录".
 
 状态机: `空 → 解析中 → 就绪(选表) → 导出中 → 完成 / 失败`.任一阶段失败都留在当前页显示原因, 不要跳空白页.
 
@@ -386,7 +386,7 @@ GPUI 的渲染与事件在一条线程上, **任何解析/解码都不能在这�
 
 ```
 crates/gui/src/
-├── main.rs      # application().with_assets().run：init → open_window
+├── main.rs      # application().with_assets().run: init → open_window
 ├── worker.rs    # 工作线程: 持有 AbfData + Model, 收 Open/Export 命令, 回 Opened/Progress/Exported/Failed
 └── app.rs       # PbixApp: 阶段状态机 + 三个渲染区(文件 / 表 / 列) + 底部进度
 ```
@@ -416,7 +416,7 @@ crates/gui/src/
 | **选列** | 每列一个 `Checkbox`, 状态是与 `table.columns` 等长的 `Vec<bool>`; 表头有"全选 / 全不选"和"已选 n / m"; 导出时把勾中的列名交给 `ExportOptions.columns` |
 | **持久化** | `%APPDATA%\pbix2csv\settings.json`, 存 `last_dir` 和 `include_hidden`; 选文件、选输出目录、切隐藏列时各写一次. 没有存窗口位置——gpui 当前版本没有稳定的退出钩子来读 bounds |
 
-**界面结构**改成主从两栏: 左侧表列表(固定 256 宽), 右侧列清单(占剩余宽度, 表头一行放筛选与批量操作), 顶部工具栏只有标题、路径和一个"选择…", 底部状态栏 + `取消` / `导出 CSV…`. 空状态没有边框盒子, 只有一句说明、一句"只解析本地文件，不上传"和一个主按钮; 整个窗口都是放置区.
+**界面结构**改成主从两栏: 左侧表列表(固定 256 宽), 右侧列清单(占剩余宽度, 表头一行放筛选与批量操作), 顶部工具栏只有标题、路径和一个"选择…", 底部状态栏 + `取消` / `导出 CSV…`. 空状态没有边框盒子, 只有一句说明和一个主按钮; 整个窗口都是放置区.
 
 ### 10.7 S9.2 补的三件事
 
@@ -483,47 +483,47 @@ pbix2csv │ 选择… │ (拖拽区, 路径居中) │ 全部引号 · CRLF �
 - 写之前先 `remove_file`, 同名旧文件直接删掉——比"截断"更彻底: 万一新结果比旧的短, 也不会有旧尾巴留在后面;
 - 底部按钮按勾选数量变文案(`导出 CSV` / `导出 3 张表`), 导出**串行**执行: 一张写完再派下一张, 而不是并发抢磁盘;
 - 每张表导出完在列表里留一条 `✓ 已导出 · 1分18秒 · 11.6 GB`, 正在写的那张显示"正在导出";
-- 底部状态栏 `导出 2/3 · G10 · 1,234 / 152,008,007 行`, 收尾是 `已导出 3 张表 · 总字节`。
+- 底部状态栏 `导出 2/3 · G10 · 1,234 / 152,008,007 行`, 收尾是 `已导出 3 张表 · 总字节`.
 
-**串行队列怎么接的**: 没有改后台线程协议, 仍是"一条命令一个结果"。GUI 里存 `queue`(要导的表下标) 和 `queue_pos`; 收到 `Exported` 就记下这张表的结果、`queue_pos += 1`, 队列没空就立刻 `start_next` 派下一张, **并且让轮询继续**(`finished = false`), 只有队列空了才 `finish_batch` 收尾。取消或失败都直接清空队列, 已写好的那几张不动。
+**串行队列怎么接的**: 没有改后台线程协议, 仍是"一条命令一个结果".GUI 里存 `queue`(要导的表下标) 和 `queue_pos`; 收到 `Exported` 就记下这张表的结果、`queue_pos += 1`, 队列没空就立刻 `start_next` 派下一张, **并且让轮询继续**(`finished = false`), 只有队列空了才 `finish_batch` 收尾.取消或失败都直接清空队列, 已写好的那几张不动.
 
-**失败要说清楚剩几张**: 中途某张表失败时, 错误信息除了原因还会补一句"还有 n 张表没导出"——不然用户看到报错, 不知道后面那些是没跑还是跑完了。
+**失败要说清楚剩几张**: 中途某张表失败时, 错误信息除了原因还会补一句"还有 n 张表没导出"——不然用户看到报错, 不知道后面那些是没跑还是跑完了.
 
-**验证**: 手头三份样本都只有一张表, 所以用两个临时改动把多表路径跑了一遍(跑完已撤): ①同一张表重复进队列, 验证串行推进与收尾计数(`已导出 2 张表 · 4.2 KB`); ②在 `Opened` 里复制出一张假表 `T2_测试`, 验证多行 UI、勾选、`导出 2 张表` 文案与逐表落盘; 假表导出会在后台报"模型里没有表", 正好验到失败分支——红字提示、队列清空、按钮恢复可用, 第一张表的标记留着。取消分支用 big.pbix 实测: 半截文件被删除, 状态回到"已取消，未完成的文件已删除"。
+**验证**: 手头三份样本都只有一张表, 所以用两个临时改动把多表路径跑了一遍(跑完已撤): ①同一张表重复进队列, 验证串行推进与收尾计数(`已导出 2 张表 · 4.2 KB`); ②在 `Opened` 里复制出一张假表 `T2_测试`, 验证多行 UI、勾选、`导出 2 张表` 文案与逐表落盘; 假表导出会在后台报"模型里没有表", 正好验到失败分支——红字提示、队列清空、按钮恢复可用, 第一张表的标记留着.取消分支用 big.pbix 实测: 半截文件被删除, 状态回到"已取消, 未完成的文件已删除".
 
 ### 10.10 左/右/下那条蓝细线
 
-系统开着「强调色用于标题栏和窗口边框」时, Windows 会给每个带原生边框的窗口描一圈 1px 强调色线。我们把系统标题栏关掉、客户区自己填满, 那圈线就只剩左、右、下三条边露着。
+系统开着「强调色用于标题栏和窗口边框」时, Windows 会给每个带原生边框的窗口描一圈 1px 强调色线.我们把系统标题栏关掉、客户区自己填满, 那圈线就只剩左、右、下三条边露着.
 
 照 `Peek/docs/index.md` §platform::window::remove_os_border 的做法, 新建 `crates/gui/src/window_fix.rs`, 在 `open_window` 的闭包里、第一帧之前调一次:
 
 1. Win11 走 `DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE)`, 按窗口改掉这个颜色, 投影保留;
-2. 这台机器是 Win10 19045, 该属性不存在、调用失败, 退回 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`——线正是非客户区画的, 关掉就没了。代价是 Win10 上没有系统投影, 缩放命中本来就是 gpui 自己的 `WM_NCHITTEST` 算的, 不受影响。
+2. 这台机器是 Win10 19045, 该属性不存在、调用失败, 退回 `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`——线正是非客户区画的, 关掉就没了.代价是 Win10 上没有系统投影, 缩放命中本来就是 gpui 自己的 `WM_NCHITTEST` 算的, 不受影响.
 
-取 HWND 用 `raw_window_handle::HasWindowHandle`(gpui 的 `Window` 实现了它), DWM 调用走 `windows` crate, 两者都只在 `cfg(windows)` 下引, 见 `crates/gui/Cargo.toml` 的 target 依赖。
+取 HWND 用 `raw_window_handle::HasWindowHandle`(gpui 的 `Window` 实现了它), DWM 调用走 `windows` crate, 两者都只在 `cfg(windows)` 下引, 见 `crates/gui/Cargo.toml` 的 target 依赖.
 
-**中间试错**: 先按"Win10 上没有 `DWMWA_BORDER_COLOR` 就换 `DwmExtendFrameIntoClientArea(-1)` 玻璃化"改过一版, 实测那圈线照旧在(客户区边界第 1 个像素仍是 `0,120,215`), 还多出一层投影, 所以放弃玻璃化。
+**中间试错**: 先按"Win10 上没有 `DWMWA_BORDER_COLOR` 就换 `DwmExtendFrameIntoClientArea(-1)` 玻璃化"改过一版, 实测那圈线照旧在(客户区边界第 1 个像素仍是 `0,120,215`), 还多出一层投影, 所以放弃玻璃化.
 
-**怎么验的**: 屏幕取色。`GetWindowRect`/`GetClientRect` 拿到窗口 1016×688、客户区 1000×680, 再 `CopyFromScreen` 逐像素打印四条边: 修之前客户区边界那一列有一个明显不同的像素(基线是 `49,49,49`, 玻璃化那版直接是强调色 `0,120,215`), 修之后边界从桌面色直接跳到内容白, 没有中间那一道。
+**怎么验的**: 屏幕取色.`GetWindowRect`/`GetClientRect` 拿到窗口 1016×688、客户区 1000×680, 再 `CopyFromScreen` 逐像素打印四条边: 修之前客户区边界那一列有一个明显不同的像素(基线是 `49,49,49`, 玻璃化那版直接是强调色 `0,120,215`), 修之后边界从桌面色直接跳到内容白, 没有中间那一道.
 
 ### 10.11 点导出后那十几秒在干什么
 
-"导出 CSV"点下去之后不是立刻开始写行, 中间有一段什么都不显示的等待。那段是**建流**: 每列要读自己的字典页(`.dictionary`, 数值列也有)、解 `.idfmeta` 的段索引, 大表的日期字典能到几十 MB。big.pbix 上 release 版这段约 20 秒(debug 版一列就能卡十几秒), 写完这些才开始按段吐行。
+"导出 CSV"点下去之后不是立刻开始写行, 中间有一段什么都不显示的等待.那段是**建流**: 每列要读自己的字典页(`.dictionary`, 数值列也有)、解 `.idfmeta` 的段索引, 大表的日期字典能到几十 MB.big.pbix 上 release 版这段约 20 秒(debug 版一列就能卡十几秒), 写完这些才开始按段吐行.
 
-以前进度回调只在段边界触发, 于是建流期间界面停在 `0 / 152,008,007 行`, 看起来像卡死。
+以前进度回调只在段边界触发, 于是建流期间界面停在 `0 / 152,008,007 行`, 看起来像卡死.
 
-改法是把回调改成带阶段的枚举 `ExportProgress::{Preparing{column, columns, name}, Writing{rows, segment, segments}}`: 建流阶段每开始一列报一次, 写行阶段照旧每段报一次。界面据此分两态:
+改法是把回调改成带阶段的枚举 `ExportProgress::{Preparing{column, columns, name}, Writing{rows, segment, segments}}`: 建流阶段每开始一列报一次, 写行阶段照旧每段报一次.界面据此分两态:
 
-- 建流: 状态栏 `导出 1/1 · G10 · 正在准备第 5/5 列 created_time（读字典、段索引）`, 进度条切 `loading(true)` 的不确定态(没有行数可算百分比, 硬画 0% 是假信息);
-- 写行: 回到 `12,582,912 / 152,008,007 行 · 段 12 / 145` 与真实百分比。
+- 建流: 状态栏 `导出 1/1 · G10 · 正在准备第 5/5 列 created_time`, 进度条切 `loading(true)` 的不确定态(没有行数可算百分比, 硬画 0% 是假信息);
+- 写行: 回到 `12,582,912 / 152,008,007 行 · 段 12 / 145` 与真实百分比.
 
-CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`。取消仍然在建流阶段逐列检查, 所以卡在字典上时点取消也会立刻生效(实测取消后半截文件被删)。
+CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month(读字典)`.取消仍然在建流阶段逐列检查, 所以卡在字典上时点取消也会立刻生效(实测取消后半截文件被删).
 
-改的文件: `core/src/export.rs`(枚举 + 两处上报)、`cli/src/main.rs`、`gui/src/worker.rs`(`Event::Preparing`)、`gui/src/app.rs`(`preparing` 字段 + 两态状态栏与进度条)。`cargo test` 14 个仍全过。
+改的文件: `core/src/export.rs`(枚举 + 两处上报)、`cli/src/main.rs`、`gui/src/worker.rs`(`Event::Preparing`)、`gui/src/app.rs`(`preparing` 字段 + 两态状态栏与进度条).`cargo test` 14 个仍全过.
 
 ### 10.12 外壳改成"两张卡片"
 
-参考 winc / Peek 那种编辑器外壳(用户给的截图): 画布是米色, 左树右文档各是一张浅一点的卡片, 卡片之间留 8px 空隙、不画分隔竖线。
+参考 winc / Peek 那种编辑器外壳(用户给的截图): 画布是米色, 左树右文档各是一张浅一点的卡片, 卡片之间留 8px 空隙、不画分隔竖线.
 
 结构:
 
@@ -543,38 +543,38 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`�
 - 关闭按钮 hover 是砖红 `#C4402F` 配米白图标(`danger` / `danger_foreground`), 另外两个仍是中性 hover——三者靠颜色区分, 不靠图标区别;
 - 两处 header 的空白都挂了 `WindowControlArea::Drag`, 中间没有系统标题栏, 拖窗口靠这两条;
 - 卡片 `.rounded(radius_lg).border_1().overflow_hidden()`: 圆角靠 `overflow_hidden` 裁掉里面列表的直角, 否则列表背景会把下面两个圆角顶成方角;
-- 表列表原来那圈 `w_64 / border_r_1` 删掉, 宽度交给左卡片, 竖线由"两张卡片之间的空隙"替代。
+- 表列表原来那圈 `w_64 / border_r_1` 删掉, 宽度交给左卡片, 竖线由"两张卡片之间的空隙"替代.
 
-**配色只改全局语义色**: 新文件 `gui/src/palette.rs`, 在 `gpui_kit::init` 之后调 `Theme::update`, 一次改掉 `background / secondary / muted / border / foreground / muted_foreground / selection / primary* / scrollbar*` 与 `radius / radius_lg`。这样按钮、输入框、单选点、进度条、滚动条全部跟着变暖, 不用在每个控件上覆写颜色; 主按钮是墨色底(比彩色更贴这套米色)。
+**配色只改全局语义色**: 新文件 `gui/src/palette.rs`, 在 `gpui_kit::init` 之后调 `Theme::update`, 一次改掉 `background / secondary / muted / border / foreground / muted_foreground / selection / primary* / scrollbar*` 与 `radius / radius_lg`.这样按钮、输入框、单选点、进度条、滚动条全部跟着变暖, 不用在每个控件上覆写颜色; 主按钮是墨色底(比彩色更贴这套米色).
 
-**坑**: `Theme` 的字段是 `Hsla`, 直接写 `rgb(0x...)` 编译不过, 要 `.into()`; 另外 `Theme::global_mut` 只改 `colors`, 不改 `tokens`(渲染用的那份)且不刷新窗口, 一定走 `Theme::update`。验证方式同样是屏幕取色: 页面 `239,234,224`、卡片 `250,248,243`, 两张卡片之间那条缝也是页面色, 说明确实是空隙而不是描边。
+**坑**: `Theme` 的字段是 `Hsla`, 直接写 `rgb(0x...)` 编译不过, 要 `.into()`; 另外 `Theme::global_mut` 只改 `colors`, 不改 `tokens`(渲染用的那份)且不刷新窗口, 一定走 `Theme::update`.验证方式同样是屏幕取色: 页面 `239,234,224`、卡片 `250,248,243`, 两张卡片之间那条缝也是页面色, 说明确实是空隙而不是描边.
 
 ### 10.13 底栏拆掉: 导出进左卡片, 进度改提示条
 
-原来右卡片底部那条 60px 工具条里塞了状态文字、耗时、进度条、导出、取消五样, 平时只有一行灰字加一个按钮, 看着像卡片被截了一块。按 `docs/design/` 里的方案二改:
+原来右卡片底部那条 60px 工具条里塞了状态文字、耗时、进度条、导出、取消五样, 平时只有一行灰字加一个按钮, 看着像卡片被截了一块.按 `docs/design/` 里的方案二改:
 
-- **导出 / 取消进左卡片底部**: `render_left_action` 在表列表下面放一个通栏按钮, 平时是"导出 CSV / 导出 n 张表", 导出中原地变成"取消"(点一次转"取消中…"并禁用)。它和表列表在同一个容器里, 语义上是"选哪些表 → 导这些表";
+- **导出 / 取消进左卡片底部**: `render_left_action` 在表列表下面放一个通栏按钮, 平时是"导出 CSV / 导出 n 张表", 导出中原地变成"取消"(点一次转"取消中…"并禁用).它和表列表在同一个容器里, 语义上是"选哪些表 → 导这些表";
 - **`render_footer` 整个删除**, 右卡片内容直接到底, 不再有那条空白带;
-- **进度改成底部居中的提示条**(`render_toast`): 480 宽、距底 16px 居中、`.occlude()` 防止点击落到下面的列表上; 它是**两层**: 外层是页面米色的一圈壳(圆角 16, 1px 描边, 6px 内边距, 阴影挂在这层), 内层才是内容面板(圆角 11, `popover` 底色, 自己也有 1px 描边)。两层是为了让提示条从卡片上"浮"起来的时候有个明确的边界, 单层只靠阴影在浅色卡上几乎看不出来;
-- **耗时(`Stopwatch`)挂在提示条第一行右侧**: 导出中逐秒走, 结束后停在最后那个值, 和"已完成/失败"同屏; 解析阶段提示条还没出现, 那时它显示在左卡片标题行, 两处互斥(`stage == Loading` 才放左边), 不会重复出现。
+- **进度改成底部居中的提示条**(`render_toast`): 480 宽、距底 16px 居中、`.occlude()` 防止点击落到下面的列表上; 它是**两层**: 外层是页面米色的一圈壳(圆角 16, 1px 描边, 6px 内边距, 阴影挂在这层), 内层才是内容面板(圆角 11, `popover` 底色, 自己也有 1px 描边).两层是为了让提示条从卡片上"浮"起来的时候有个明确的边界, 单层只靠阴影在浅色卡上几乎看不出来;
+- **耗时(`Stopwatch`)挂在提示条第一行右侧**: 导出中逐秒走, 结束后停在最后那个值, 和"已完成/失败"同屏; 解析阶段提示条还没出现, 那时它显示在左卡片标题行, 两处互斥(`stage == Loading` 才放左边), 不会重复出现.
 - 提示条三态: 导出中(绿点 + `正在导出 G10 · 1/1` + 进度条 + 行数/建流列号)、完成(对勾 + `已导出 3 张表 · 4.2 GB`)、失败(红点 + 错误原文); **只有点 × 才消失**, 完成也不自动收;
 - 建流阶段没有行数可算百分比, 进度条走 `loading(true)` 不确定态, 右侧文字报"正在准备第 3/5 列 created_time";
-- **耗时(`Stopwatch`)挂到左卡片标题行**: 它以前在最底栏, 底栏没了会跟着消失; 放在字标右边、打开图标左边, 解析时就不再需要提示条也能看到秒数。(后来导出的耗时移进提示条, 见上一段; 左卡片只在解析阶段显示它。)
+- **耗时(`Stopwatch`)挂到左卡片标题行**: 它以前在最底栏, 底栏没了会跟着消失; 放在字标右边、打开图标左边, 解析时就不再需要提示条也能看到秒数.(后来导出的耗时移进提示条, 见上一段; 左卡片只在解析阶段显示它.)
 
-`status_line()` 拆成 `toast_title()` / `toast_detail()`: 前者是提示条第一行(导出中/完成/失败/已取消), 后者只在导出中有内容(建流报列、写行报行数)。`toast_open` 控制显隐, 在开始导出、失败、取消、收尾四处置 true。
+`status_line()` 拆成 `toast_title()` / `toast_detail()`: 前者是提示条第一行(导出中/完成/失败/已取消), 后者只在导出中有内容(建流报列、写行报行数).`toast_open` 控制显隐, 在开始导出、失败、取消、收尾四处置 true.
 
-**滚动条只留滑块**: 默认的槽会带一层比卡片略深的底色, 在卡边上就是一条灰带。两处滚动条都加 `.styles(|s| s.track(|t| t.bg(surface).border_color(surface)).track_hover(..).track_active(..))`, 三种状态的槽都填卡片色(`theme.secondary`), 边框也同色——这样右边只剩那根滑块, 和卡片背景连成一片。实测取色: 列表右侧 `211,203,186`(滑块) 与 `250,248,243`(卡片), 中间的槽不再是第三色。
+**滚动条只留滑块**: 默认的槽会带一层比卡片略深的底色, 在卡边上就是一条灰带.两处滚动条都加 `.styles(|s| s.track(|t| t.bg(surface).border_color(surface)).track_hover(..).track_active(..))`, 三种状态的槽都填卡片色(`theme.secondary`), 边框也同色——这样右边只剩那根滑块, 和卡片背景连成一片.实测取色: 列表右侧 `211,203,186`(滑块) 与 `250,248,243`(卡片), 中间的槽不再是第三色.
 
 ### 10.14 导出按钮改成右下角浮动
 
-方案二用了半天, 又换回 `docs/design/03-导出浮在右下.png` 那种: 左卡片底部那条通栏按钮撤掉, 两张卡片都变成"内容到底"的干净边缘, 导出按钮浮在右卡片右下角(`bottom/right` 各 16px)。
+方案二用了半天, 又换回 `docs/design/03-导出浮在右下.png` 那种: 左卡片底部那条通栏按钮撤掉, 两张卡片都变成"内容到底"的干净边缘, 导出按钮浮在右卡片右下角(`bottom/right` 各 16px).
 
 - 浮动件是 `render_export_action`: 胶囊形(`rounded(px(999.))`), 平时"导出 CSV / 导出 n 张表", 导出中原地变"取消"; 外面再包一层同样圆角的 div 用来挂阴影(阴影形状取自包裹元素, 直接挂在 Button 上会被它自己的圆角切);
 - **只在 `self.file.is_some()` 时出现**: 空状态上放一颗禁用按钮纯属噪音, 那时主操作是"选择文件";
 - 浮层会压住列清单最后几行, 所以列表内容尾部加了一个 56px 的空 div 当避让, 滚到底时最后一行能停在按钮上方, 而不是被盖住;
-- 表列表、列清单、提示条都没动, 只把原来那条通栏按钮的位置让出来。
+- 表列表、列清单、提示条都没动, 只把原来那条通栏按钮的位置让出来.
 
-阴影和提示条同一套(`BoxShadow::new(...).blur_radius(px(8.)).spread_radius(px(-3.))`), 这样"浮在卡片上"的两块东西看起来是同一层。
+阴影和提示条同一套(`BoxShadow::new(...).blur_radius(px(8.)).spread_radius(px(-3.))`), 这样"浮在卡片上"的两块东西看起来是同一层.
 
 ### 10.15 导出挪进标题行
 
@@ -586,9 +586,9 @@ CLI 也顺带受益: stderr 会打出 `准备第 2/12 列 month（读字典）`�
 
 - `render_export_action` 变成标题行里的一个小按钮(`Button::small()`), 紧挨在"CSV 怎么写出来"右边、窗口三键左边; 导出中原地变"取消"(outline);
 - 浮动层、外层 `relative()` 容器、列清单尾部那 56px 避让一起删掉——列表重新铺到卡片底边;
-- 空状态也显示按钮(禁用), 因为标题行里它是"这一屏的固定动作", 藏起来反而跳。
+- 空状态也显示按钮(禁用), 因为标题行里它是"这一屏的固定动作", 藏起来反而跳.
 
-标题行宽度是硬约束: 1000px 窗口下路径还剩约 380px, 760px 最小窗口时路径会被挤到 ~140px 并截断, 但按钮组本身不换行、不压缩(`flex_shrink_0`)。
+标题行宽度是硬约束: 1000px 窗口下路径还剩约 380px, 760px 最小窗口时路径会被挤到 ~140px 并截断, 但按钮组本身不换行、不压缩(`flex_shrink_0`).
 
 ---
 
@@ -625,9 +625,9 @@ DataModel
 跳过 102 字节签名后, 依次读 5 个 u64: 
   main_chunks_per_thread, prefix_chunks_per_thread,
   prefix_thread_count, main_thread_count, chunk_uncompressed_size
-然后: prefix_thread_count 个 group, 再 main_thread_count 个 group；
-每个 group = chunks_per_thread 个 [u32,u32,payload]；
-**同一个 group 内共享一份历史窗口, 必须顺序解压；group 之间互相独立, 可并行**；
+然后: prefix_thread_count 个 group, 再 main_thread_count 个 group;
+每个 group = chunks_per_thread 个 [u32,u32,payload];
+**同一个 group 内共享一份历史窗口, 必须顺序解压;group 之间互相独立, 可并行**;
 输出顺序 = prefix groups 依次, 再 main groups 依次.
 ```
 
@@ -645,7 +645,7 @@ ABF: **85 个条目**(头部记 `Files=88`), 合计 355,735 字节.三段 XML �
 | `VirtualDirectory` | `m_cbOffsetHeader`=438272, `DataSize`=24366 | **UTF-8** |
 | `BackupLog` | 虚拟目录里最后一个 `BackupFile`(`LOG`, offset 359971, size 76902) | **UTF-16LE + BOM** |
 
-坑: 头部不是"从 72 读 4096 字节", 那会多读 72 字节把下一段的二进制吃进来；正确长度是 `0x1000 - 72 = 4024`, 并在第一个 NUL 处截断.
+坑: 头部不是"从 72 读 4096 字节", 那会多读 72 字节把下一段的二进制吃进来;正确长度是 `0x1000 - 72 = 4024`, 并在第一个 NUL 处截断.
 
 ### 11.3 metadata.sqlitedb 结构(S3 的依据)
 
@@ -678,17 +678,17 @@ StorageFolder (ID, Path)      -- 形如 "GL TEST (12).tbl\27.prt"
 | chunk | **1487 个, 分 10 个 group** |
 | 解压后 | **3,118,010,368 字节(2.9 GB)** |
 | 耗时 | `list` 全流程 **13.6 s**(解压 2.9 GB + ABF 解析 + 查 sqlitedb) |
-| ABF | 40 个条目, 3,117,953,195 字节；头部在 3,117,998,080 |
+| ABF | 40 个条目, 3,117,953,195 字节;头部在 3,117,998,080 |
 | 模型 | 1 张用户表 `G10`, **152,008,007 行 × 5 列, 5 列全是 String** |
 | 存储 | `idx` 字典 197.9 MB、`idx` 数据段 395.9 MB(单 partition `20.prt`) |
 
 三条结论: 
 
-1. 多线程布局与文档 11.1 的推断一致, **group 内顺序、group 间独立**；流式解压 + 临时文件 mmap 跑通, 峰值内存与文件大小无关(Drop 时临时文件自动删掉).
+1. 多线程布局与文档 11.1 的推断一致, **group 内顺序、group 间独立**;流式解压 + 临时文件 mmap 跑通, 峰值内存与文件大小无关(Drop 时临时文件自动删掉).
 2. 152M 行 × 5 列大致对应 **10–15 GB CSV**, 这就是 S4/S7 的真实性能目标, 而不是小样本那种 100 行.
 3. 这个样本 5 列全是 String, 所以 decimal / datetime / currency 的解码分支**仍未被真实数据覆盖**(只有小样本的 `debit`/`credit` 两个 Double 列).S4 的类型细节要么继续只用小样本, 要么再补一份带日期/金额列的模型.
 
-### 11.5 S4 实测：数值列解码
+### 11.5 S4 实测: 数值列解码
 
 | 项 | 实测值 |
 |---|---|
@@ -696,19 +696,19 @@ StorageFolder (ID, Path)      -- 形如 "GL TEST (12).tbl\27.prt"
 | `debit` 段 | records=100, base_id=1, compression_class=`0xABA5A`(HybridRLE), sub=`0xABA56` → **bit_width=32**, min_data_id=3, has_nulls=false |
 | `.idf` | primary=16 条 `(data_value, repeat)`, 实际只有 `(3, 68)` 与 `(0xFFFFFFFF, 32)`, 后 14 条零填充; sub=17 个 64 位字 |
 | 哨兵规则 | `data_value + 已消费个数 == 0xFFFFFFFF` → 这一段取位打包流, 已确认 |
-| 值换算 | `value = (id + BaseId) / Magnitude`, 本例 BaseId=-3、Magnitude=100；首个位打包 id=25,750,443 → **257,504.4** |
-| 对拍结果 | 与源 CSV(`D:\init\Deaktop\test_data\EasyCsv\xan\GL_TEST.csv`)比多重集：`debit` / `credit` **各 100 行完全一致** |
+| 值换算 | `value = (id + BaseId) / Magnitude`, 本例 BaseId=-3、Magnitude=100;首个位打包 id=25,750,443 → **257,504.4** |
+| 对拍结果 | 与源 CSV(`D:\init\Deaktop\test_data\EasyCsv\xan\GL_TEST.csv`)比多重集: `debit` / `credit` **各 100 行完全一致** |
 
-两个踩过的坑, 记下来省得再来一次：
+两个踩过的坑, 记下来省得再来一次: 
 
-- 按 `u8`=1 字节读 `.idfmeta` 会立刻错位, 报"标记不匹配 `\<1:CS\\0`"；改成 8 字节后所有字段(records=100、min=max=3/31,350,442)才对上.
-- 前 68 行解出全 0 不是 bug：VertiPaq 为压缩把相同值排在一起, 存储序就是 `0` 在前. 所以**对拍只能比多重集, 不能比逐行顺序**.
+- 按 `u8`=1 字节读 `.idfmeta` 会立刻错位, 报"标记不匹配 `\<1:CS\\0`";改成 8 字节后所有字段(records=100、min=max=3/31,350,442)才对上.
+- 前 68 行解出全 0 不是 bug: VertiPaq 为压缩把相同值排在一起, 存储序就是 `0` 在前. 所以**对拍只能比多重集, 不能比逐行顺序**.
 
-### 11.6 S5 实测：字符串字典与 Huffman
+### 11.6 S5 实测: 字符串字典与 Huffman
 
-走的是 FFI：`vendor/xmhuffman`(`xmhuffman_kernel.h` + `xmhuffman_kernel.c`, 共约 10 KB, MIT), 只做三件事——展开 128 字节半字节码长表、建规范 Huffman 表、按位偏移解字符串.
+走的是 FFI: `vendor/xmhuffman`(`xmhuffman_kernel.h` + `xmhuffman_kernel.c`, 共约 10 KB, MIT), 只做三件事——展开 128 字节半字节码长表、建规范 Huffman 表、按位偏移解字符串.
 
-`.dictionary`(字符串字典)的层：
+`.dictionary`(字符串字典)的层: 
 
 ```
 s32 type(=2) + 6×s32 hash
@@ -723,7 +723,7 @@ page_count × Page { u64 mask, u8 nulls, u64 start, u64 count, u8 compressed,
 u64 handle_count, u32 elem_size(=8), handle_count × (u32 bit_offset, u32 page_id)
 ```
 
-三种字符集模式(按 `charset_id` 区分)：
+三种字符集模式(按 `charset_id` 区分): 
 
 | `charset_id` | `charset_used` | 每个符号 | 解码 |
 |---|---|---|---|
@@ -733,18 +733,18 @@ u64 handle_count, u32 elem_size(=8), handle_count × (u32 bit_offset, u32 page_i
 
 数据 ID 从 **3** 开始(2 是 NULL 哨兵), 页按顺序解码、页内按 handle 的位偏移切分.
 
-验证结果：小样本 `GL_TEST` 的 **12 列全部与源 CSV 多重集一致**(10 个字符串列 + 2 个 Double 列), 含 `description` 里的 `/`、10 位账号、中文没有乱码.
+验证结果: 小样本 `GL_TEST` 的 **12 列全部与源 CSV 多重集一致**(10 个字符串列 + 2 个 Double 列), 含 `description` 里的 `/`、10 位账号、中文没有乱码.
 
-一个尚未解决的工程问题：当前 `decode_column_text` 会把整列物化成 `Vec<Option<String>>`, 对 1.52 亿行的 `G10` 会吃十几 GB 内存. 流式分段输出是 **S7** 的活, 现阶段不拿大样本跑列解码.
+一个尚未解决的工程问题: 当前 `decode_column_text` 会把整列物化成 `Vec<Option<String>>`, 对 1.52 亿行的 `G10` 会吃十几 GB 内存. 流式分段输出是 **S7** 的活, 现阶段不拿大样本跑列解码.
 
 ---
 
-### 11.7 S7 实测：流式导出
+### 11.7 S7 实测: 流式导出
 
-两个关键事实：
+两个关键事实: 
 
 1. `.idf` 里段是**顺序排列**的, 所以不需要随机访问, 用游标 `next_idf_segment(bytes, &mut pos)` 按需读一段即可. 这样峰值内存只跟"一段 × 列数"有关, 和表总行数无关.
-2. `.idfmeta` 的 SDOs **不能用来切分**. 实测 `year` / `debit` 的 CSDOs 都是 `size=0, offset=16`, 而且 `has_subsegment=true` 时里面还嵌一层 CSDOs：
+2. `.idfmeta` 的 SDOs **不能用来切分**. 实测 `year` / `debit` 的 CSDOs 都是 `size=0, offset=16`, 而且 `has_subsegment=true` 时里面还嵌一层 CSDOs: 
 
 ```
 180: "<1:SDOs\0"  "<1:CSDOs\0"  i64=0(段大小)  i64=16(段偏移)
@@ -776,11 +776,11 @@ u64 handle_count, u32 elem_size(=8), handle_count × (u32 bit_offset, u32 page_i
 
 **注意**: CSV 的行序是 VertiPaq 的**物理存储序**(RLE/字典排序), 不等于原表顺序, 也不等于 `idx` 顺序. 需要确定顺序请导出后自行排序, 或后续加 `--order-by`.
 
-### 11.8 S6 实测：类型 → 文本
+### 11.8 S6 实测: 类型 → 文本
 
-样本 `testdata/s6_types.pbix`（22 列 × 5 行，CSV 见 `testdata/s6_types.csv`，生成脚本 `make_s6_types.py`）。
+样本 `testdata/s6_types.pbix`(22 列 × 5 行, CSV 见 `testdata/s6_types.csv`, 生成脚本 `make_s6_types.py`).
 
-**最重要的发现：数值列也有字典。** 之前以为只有字符串列有 `.dictionary`，实际上 Double / Decimal / DateTime 也会走字典，此时 `.idf` 里存的是"第几个值"，字典里才是真正的数：
+**最重要的发现: 数值列也有字典.** 之前以为只有字符串列有 `.dictionary`, 实际上 Double / Decimal / DateTime 也会走字典, 此时 `.idf` 里存的是"第几个值", 字典里才是真正的数: 
 
 ```
 0   s32 type        0=long(i64)  1=real(f64)  2=string(见 11.6)
@@ -791,44 +791,44 @@ u64 handle_count, u32 elem_size(=8), handle_count × (u32 bit_offset, u32 page_i
 40  count 个值
 ```
 
-三处验证：`dbl` 字典里直接躺着 `0.1`、`0.3333333333333333`、`1e20`；23 MB 的 `LocalDateTable.Date` 字典满足 `40 + count*8 == 文件长度`（2,958,829 个 f64）；`dec4` 是 i64 的 `12345678`。数据 ID 与字典下标的关系是 `index = id - 3`。
+三处验证: `dbl` 字典里直接躺着 `0.1`、`0.3333333333333333`、`1e20`;23 MB 的 `LocalDateTable.Date` 字典满足 `40 + count*8 == 文件长度`(2,958,829 个 f64);`dec4` 是 i64 的 `12345678`.数据 ID 与字典下标的关系是 `index = id - 3`.
 
-**各类型的真实存储形态**：
+**各类型的真实存储形态**: 
 
 | 类型 | 存储 | 换算 |
 |---|---|---|
 | String | 字符串字典 + Huffman | 见 11.6 |
 | Int64 | 值编码 | `(id + BaseId) / Magnitude` |
-| Double | real 字典（f64）或值编码 | 直接用 |
-| Decimal / Currency | long 字典（i64，**放大 10⁴**） | `12345678` → `1234.5678` |
-| DateTime | real 字典（f64，**OLE 日序**） | `46024.127835648149` → `2026-01-02 03:04:05` |
-| Bool | 值编码，0/1 | → `false` / `true` |
+| Double | real 字典(f64)或值编码 | 直接用 |
+| Decimal / Currency | long 字典(i64, **放大 10⁴**) | `12345678` → `1234.5678` |
+| DateTime | real 字典(f64, **OLE 日序**) | `46024.127835648149` → `2026-01-02 03:04:05` |
+| Bool | 值编码, 0/1 | → `false` / `true` |
 
-DateTime 是 OLE 日序这一点，用 `2026-01-02 03:04:05` 对应的 `46024.127835648149` 直接确认，不用猜刻度。
+DateTime 是 OLE 日序这一点, 用 `2026-01-02 03:04:05` 对应的 `46024.127835648149` 直接确认, 不用猜刻度.
 
-**输出规则**（全部输出字符串）：
+**输出规则**(全部输出字符串): 
 
 | 情况 | 输出 |
 |---|---|
-| 整数 | `42`（无小数点） |
-| 浮点 | 最短往返、**不用科学计数法**：`1e20` → `100000000000000000000`，`1e-20` → `0.00000000000000000001` |
-| Decimal | 放大 10⁴ 还原，**去掉尾零**：`12345.6700` → `12345.67`，`0.0000` → `0` |
-| DateTime | `yyyy-MM-dd HH:mm:ss`，亚秒非零补 `.fff` |
+| 整数 | `42`(无小数点) |
+| 浮点 | 最短往返、**不用科学计数法**: `1e20` → `100000000000000000000`, `1e-20` → `0.00000000000000000001` |
+| Decimal | 放大 10⁴ 还原, **去掉尾零**: `12345.6700` → `12345.67`, `0.0000` → `0` |
+| DateTime | `yyyy-MM-dd HH:mm:ss`, 亚秒非零补 `.fff` |
 | Bool | `true` / `false` |
-| null | 空字段（可用 `--null-text` 改写） |
+| null | 空字段(可用 `--null-text` 改写) |
 
-**一个必须说清楚的精度事实**：Power BI 的 DateTime 分辨率是 **1/300 秒**，所以 `.999` 和 `.001` 存进模型时就已经不是原值了。实测 `2038-01-19 03:14:07.999` 存成 `…07.999999`，量化为 1/300 秒后是 **`03:14:08.000`**；`.001` 同理退化成 `.000`。这不是解码误差，是模型精度本身的限制——`.123`、`.500` 这类能落在 1/300 网格上的值都原样保留。
+**一个必须说清楚的精度事实**: Power BI 的 DateTime 分辨率是 **1/300 秒**, 所以 `.999` 和 `.001` 存进模型时就已经不是原值了.实测 `2038-01-19 03:14:07.999` 存成 `…07.999999`, 量化为 1/300 秒后是 **`03:14:08.000`**;`.001` 同理退化成 `.000`.这不是解码误差, 是模型精度本身的限制——`.123`、`.500` 这类能落在 1/300 网格上的值都原样保留.
 
-**与源 CSV 的差异**：110 格中 20 格不同，全部可归类：
+**与源 CSV 的差异**: 110 格中 20 格不同, 全部可归类: 
 
 | 类别 | 例子 | 责任方 |
 |---|---|---|
-| 尾空白被裁 / 纯空白变空 | `'  padded  '` → `'  padded'`，`'\t'` → `''` | Power Query 解析 CSV |
-| 越界日期变 null | `0001-01-01` → 空（模型只支持 1899-12-30 ~ 9999-12-31） | Power BI 模型 |
+| 尾空白被裁 / 纯空白变空 | `'  padded  '` → `'  padded'`, `'\t'` → `''` | Power Query 解析 CSV |
+| 越界日期变 null | `0001-01-01` → 空(模型只支持 1899-12-30 ~ 9999-12-31) | Power BI 模型 |
 | 亚秒精度 | `.999` → `08.000` | 模型的 1/300 秒 |
-| 数字格式选择 | `1e20` → 全数字，`0.00` → `0` | 我们的输出规则（有意为之） |
+| 数字格式选择 | `1e20` → 全数字, `0.00` → `0` | 我们的输出规则(有意为之) |
 
-边界值全部正确：`1899-12-31 23:59:59`、`1900-01-01`、`2000-02-29`、`9999-12-31 23:59:59`、i64 上下界、`9007199254740993` 未退化成 `…992`。
+边界值全部正确: `1899-12-31 23:59:59`、`1900-01-01`、`2000-02-29`、`9999-12-31 23:59:59`、i64 上下界、`9007199254740993` 未退化成 `…992`.
 
 ## 12. 参考资料
 

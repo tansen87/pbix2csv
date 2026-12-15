@@ -1,11 +1,11 @@
-//! CSV 输出（S7）：引号、转义、换行、列数断言都在这里。
+//! CSV 输出(S7): 引号、转义、换行、列数断言都在这里.
 //!
-//! 规则（见 DESIGN.md 第 4 节）：
-//! - 编码固定 UTF-8 无 BOM；
-//! - 默认全字段加引号（`quote_all`），任何分隔符冲突都免疫；
-//! - 字段内的 `"` 双写；含 CR / LF / 分隔符时（minimal 模式）强制加引号；
-//! - 每行校验列数，不匹配立刻报错，不静默错位；
-//! - `sanitize` 可以把 CR / LF / TAB 换成空格，给"只认行"的下游用。
+//! 规则(见 DESIGN.md 第 4 节): 
+//! - 编码固定 UTF-8 无 BOM;
+//! - 默认全字段加引号(`quote_all`), 任何分隔符冲突都免疫;
+//! - 字段内的 `"` 双写;含 CR / LF / 分隔符时(minimal 模式)强制加引号;
+//! - 每行校验列数, 不匹配立刻报错, 不静默错位;
+//! - `sanitize` 可以把 CR / LF / TAB 换成空格, 给"只认行"的下游用.
 
 use std::io::{self, Write};
 
@@ -22,7 +22,7 @@ pub struct CsvOptions {
     pub crlf: bool,
     pub quote_all: bool,
     pub sanitize: Sanitize,
-    /// 空值写成什么，默认空字段
+    /// 空值写成什么, 默认空字段
     pub null_text: String,
 }
 
@@ -72,7 +72,7 @@ impl<W: Write> CsvSink<W> {
         assert_eq!(
             cells.len(),
             self.ncols,
-            "列数不匹配：表头 {} 列，数据 {} 列",
+            "列数不匹配: 表头 {} 列, 数据 {} 列",
             self.ncols,
             cells.len()
         );
@@ -139,7 +139,7 @@ impl<W: Write> CsvSink<W> {
                     self.row.push(b'"');
                 }
                 (b'\r', Sanitize::Space) => {
-                    // CRLF 折成一个空格，避免一个换行变两个空格
+                    // CRLF 折成一个空格, 避免一个换行变两个空格
                     if bytes.get(i + 1) == Some(&b'\n') {
                         i += 1;
                     }
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(out, "\"c\"\n\"a\"\n");
     }
 
-    // 极简 CSV 解析，只为验证"一行还是一条数据"
+    // 极简 CSV 解析, 只为验证"一行还是一条数据"
     fn csv_reader(bytes: &[u8]) -> Vec<Vec<String>> {
         let text = String::from_utf8_lossy(bytes).to_string();
         let mut rows = Vec::new();

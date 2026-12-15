@@ -1,7 +1,7 @@
 use std::path::Path;
 
 fn main() {
-    // 不要 canonicalize：Windows 上会带 \\?\ 前缀，cl.exe 认不出来
+    // 不要 canonicalize: Windows 上会带 \\?\ 前缀, cl.exe 认不出来
     let vendor = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -9,7 +9,7 @@ fn main() {
         .join("xmhuffman");
 
     let src = vendor.join("src").join("xmhuffman_kernel.c");
-    assert!(src.exists(), "缺少 C 源码：{}", src.display());
+    assert!(src.exists(), "缺少 C 源码: {}", src.display());
 
     let mut build = cc::Build::new();
     build

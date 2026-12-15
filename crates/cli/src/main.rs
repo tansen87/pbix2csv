@@ -58,19 +58,19 @@ enum Command {
         table: String,
         #[arg(short, long)]
         out: PathBuf,
-        /// 只导这些列（逗号分隔）
+        /// 只导这些列(逗号分隔)
         #[arg(long)]
         columns: Option<String>,
         /// 最多导多少行
         #[arg(long)]
         limit: Option<u64>,
-        /// 引号策略：all（默认）或 minimal
+        /// 引号策略: all(默认)或 minimal
         #[arg(long, default_value = "all")]
         quote: String,
-        /// 换行：crlf（默认）或 lf
+        /// 换行: crlf(默认)或 lf
         #[arg(long, default_value = "crlf")]
         eol: String,
-        /// 把 CR/LF/TAB 压成空格：none（默认）或 space
+        /// 把 CR/LF/TAB 压成空格: none(默认)或 space
         #[arg(long, default_value = "none")]
         sanitize: String,
         /// 空值写成什么文本
@@ -399,7 +399,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                             columns,
                             name,
                         } => {
-                            eprintln!("  准备第 {column}/{columns} 列 {name}（读字典）");
+                            eprintln!("  准备第 {column}/{columns} 列 {name}(读字典)");
                         }
                         pbix2csv_core::export::ExportProgress::Writing { rows, segment, .. } => {
                             if last_print.elapsed().as_millis() >= 1000 {
@@ -420,16 +420,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             println!("已导出  {}", out.display());
             println!("  行数    {}", stats.rows);
-            println!("  体积    {}（{} 字节）", human_bytes(total_bytes), total_bytes);
+            println!("  体积    {}({} 字节)", human_bytes(total_bytes), total_bytes);
             println!("  段数    {}", stats.segments);
-            println!("  建流    {:?}（读字典 / idfmeta）", stats.build_elapsed);
+            println!("  建流    {:?}(读字典 / idfmeta)", stats.build_elapsed);
             println!(
-                "  导出    {:?}（{:>8.0} 行/秒）",
+                "  导出    {:?}({:>8.0} 行/秒)",
                 stats.elapsed,
                 stats.rows as f64 / stats.elapsed.as_secs_f64().max(0.001)
             );
             if matches!(opts.csv.sanitize, Sanitize::Space) {
-                eprintln!("注意：已开启 sanitize=space，CR/LF/TAB 被替换为空格，不是无损导出");
+                eprintln!("注意: 已开启 sanitize=space, CR/LF/TAB 被替换为空格, 不是无损导出");
             }
             Ok(())
         }
@@ -477,7 +477,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
 
             let values = pbix2csv_core::column::decode_column_text(&abf, data.as_slice(), col)?;
-            println!("行数      {}（期望 {}）", values.len(), tbl.rows);
+            println!("行数      {}(期望 {})", values.len(), tbl.rows);
 
             if debug {
                 print!(
@@ -506,7 +506,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     s.push('\n');
                 }
                 std::fs::write(&out, s)?;
-                println!("已写出    {}（{} 行）", out.display(), values.len());
+                println!("已写出    {}({} 行)", out.display(), values.len());
             }
 
             println!("  总耗时    {:?}", started.elapsed());
@@ -515,7 +515,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// 统计写出字节数的包装器（进度里要读，所以用 Rc<Cell> 共享）。
+/// 统计写出字节数的包装器(进度里要读, 所以用 Rc<Cell> 共享).
 struct Counting<W: Write> {
     inner: W,
     bytes: Rc<Cell<u64>>,

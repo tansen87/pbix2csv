@@ -1,7 +1,7 @@
 //! Xpress9 解码器的安全封装.
 //!
 //! C 参考实现来自 `vendor/xpress9`(`Hugoberry/xpress9-python`, MIT).
-//! 每个 `Decoder` 持有独立的解码器状态(历史窗口), **同一个窗口内的 chunk 必须顺序解压**；
+//! 每个 `Decoder` 持有独立的解码器状态(历史窗口), **同一个窗口内的 chunk 必须顺序解压**;
 //! 不同窗口(多线程形态里的 group)之间相互独立, 可以并行.
 
 use std::ffi::c_void;
@@ -56,7 +56,7 @@ pub struct Decoder {
     ctx: NonNull<Xpress9Context>,
 }
 
-// C 侧状态没有全局可变数据, 跨线程移动是安全的；但同一个 Decoder 不能被并发使用(故不实现 Sync).
+// C 侧状态没有全局可变数据, 跨线程移动是安全的;但同一个 Decoder 不能被并发使用(故不实现 Sync).
 unsafe impl Send for Decoder {}
 
 impl Decoder {

@@ -1,4 +1,4 @@
-//! pbix2csv 桌面端。
+//! pbix2csv 桌面端.
 //!
 //! `gpui_kit::init` 必须先于开窗; 窗口由 `open_window` 包一层 `Root`,
 //! 这样对话框、通知、tooltip 才有地方挂.

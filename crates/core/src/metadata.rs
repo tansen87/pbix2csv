@@ -76,7 +76,7 @@ pub struct ColumnInfo {
     pub position: i64,
     /// 字典文件(`.dictionary`), 字符串列才有
     pub dictionary: Option<String>,
-    /// 值编码参数：value = (id + base_id) / magnitude
+    /// 值编码参数: value = (id + base_id) / magnitude
     pub base_id: i64,
     pub magnitude: f64,
     /// 哈希索引文件(`.hidx`), 值编码列通常有
@@ -107,7 +107,7 @@ pub struct Model {
 impl Model {
     /// 从一个 `metadata.sqlitedb` 的字节流打开模型.
     ///
-    /// rusqlite 只接受路径, 所以先落一个临时文件；SQLite 本身是只读打开的.
+    /// rusqlite 只接受路径, 所以先落一个临时文件;SQLite 本身是只读打开的.
     pub fn open(bytes: &[u8]) -> Result<Self> {
         let temp = TempFile::new()?;
         fs::write(temp.path(), bytes)?;

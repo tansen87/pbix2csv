@@ -1,10 +1,10 @@
-//! VertiPaq 规范 Huffman 字符串解码（FFI）。
+//! VertiPaq 规范 Huffman 字符串解码(FFI).
 //!
-//! C 内核来自 `vendor/xmhuffman`（`Hugoberry/xmhuffman-cython`，MIT），
-//! 只做三件事：把 128 字节的"半字节压缩码长表"展开成 256 个码长、
-//! 建规范 Huffman 解码表、按位偏移逐条解字符串。
+//! C 内核来自 `vendor/xmhuffman`(`Hugoberry/xmhuffman-cython`, MIT), 
+//! 只做三件事: 把 128 字节的"半字节压缩码长表"展开成 256 个码长、
+//! 建规范 Huffman 解码表、按位偏移逐条解字符串.
 //!
-//! 调用方（`pbix2csv-core`）负责解析 `.dictionary` 的页结构。
+//! 调用方(`pbix2csv-core`)负责解析 `.dictionary` 的页结构.
 
 use std::ffi::c_int;
 use std::fmt;
@@ -38,14 +38,14 @@ unsafe extern "C" {
     ) -> isize;
 }
 
-/// 每个符号怎么落成字节。
+/// 每个符号怎么落成字节.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {
-    /// 一个符号一个字节，字节序列是 UTF-16LE
+    /// 一个符号一个字节, 字节序列是 UTF-16LE
     General,
-    /// 一个符号一个字节，按 latin-1 解释
+    /// 一个符号一个字节, 按 latin-1 解释
     Latin1,
-    /// 一个符号两个字节 `[symbol, charset_byte]`，即 UTF-16LE 就绪
+    /// 一个符号两个字节 `[symbol, charset_byte]`, 即 UTF-16LE 就绪
     Single(u8),
 }
 
@@ -59,21 +59,21 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Build(code) => write!(f, "Huffman 表构建失败（code={code}）"),
-            Error::Decode(code) => write!(f, "Huffman 解码失败（code={code}）"),
-            Error::BadEncodeArray(n) => write!(f, "码长表长度应为 128，实际 {n}"),
+            Error::Build(code) => write!(f, "Huffman 表构建失败(code={code})"),
+            Error::Decode(code) => write!(f, "Huffman 解码失败(code={code})"),
+            Error::BadEncodeArray(n) => write!(f, "码长表长度应为 128, 实际 {n}"),
         }
     }
 }
 
 impl std::error::Error for Error {}
 
-/// 解一页字符串。
+/// 解一页字符串.
 ///
 /// * `bitstream` —— `compressed_string_buffer`
 /// * `encode_array` —— 128 字节半字节压缩的码长表
-/// * `offsets` —— 每条字符串的起始**位**偏移（同一页内升序）
-/// * `total_bits` —— 该页位流总位数，作为最后一条字符串的结束标记
+/// * `offsets` —— 每条字符串的起始**位**偏移(同一页内升序)
+/// * `total_bits` —— 该页位流总位数, 作为最后一条字符串的结束标记
 pub fn decode_page(
     bitstream: &[u8],
     encode_array: &[u8],
@@ -102,13 +102,13 @@ pub fn decode_page(
         return Err(Error::Build(rc));
     }
 
-    // 3) 位流按字节对内互换（引擎的位序与解码器相反）
+    // 3) 位流按字节对内互换(引擎的位序与解码器相反)
     let mut swapped = vec![0u8; bitstream.len()];
     unsafe {
         xmh_swap_pairs(bitstream.as_ptr(), swapped.as_mut_ptr(), bitstream.len());
     }
 
-    // 4) 输出缓冲：每个符号至少 1 位，single 模式每符号 2 字节
+    // 4) 输出缓冲: 每个符号至少 1 位, single 模式每符号 2 字节
     let per_symbol = match charset {
         Charset::Single(_) => 2,
         _ => 1,

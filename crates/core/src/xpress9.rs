@@ -11,7 +11,7 @@
 //! ```
 //!
 //! 多线程形态(实测 `testdata/big.pbix`): 签名之后多了 5 个 u64 头, 
-//! 再按 group 依次排列 chunk；**同一 group 共享历史窗口, 必须顺序解压**.
+//! 再按 group 依次排列 chunk;**同一 group 共享历史窗口, 必须顺序解压**.
 //!
 //! 大文件不能整块读进内存, 所以解压一律走"流式写入 sink", 需要随机访问时
 //! 落临时文件 + mmap(见 [`decompress_mapped`]).
@@ -263,14 +263,14 @@ pub fn decompress_into<W: Write>(pbix: &Path, sink: &mut W) -> Result<Stats> {
     }
 }
 
-/// 解压到内存(只适合小文件；大文件请用 [`decompress_mapped`]).
+/// 解压到内存(只适合小文件;大文件请用 [`decompress_mapped`]).
 pub fn decompress_datamodel(pbix: &Path) -> Result<(Vec<u8>, Stats)> {
     let mut buf = Vec::new();
     let stats = decompress_into(pbix, &mut buf)?;
     Ok((buf, stats))
 }
 
-/// 解压到临时文件并 mmap, 返回可随机访问的只读视图；Drop 时删除临时文件.
+/// 解压到临时文件并 mmap, 返回可随机访问的只读视图;Drop 时删除临时文件.
 pub fn decompress_mapped(pbix: &Path) -> Result<MappedAbf> {
     let path = temp_abf_path();
     {

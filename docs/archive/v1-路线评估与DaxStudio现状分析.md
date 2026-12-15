@@ -42,7 +42,7 @@ dscmd csv C:\temp\b.csv -s localhost:PORT -d "<GUID>" -q "EVALUATE 'Sales'"
 ```
 
 源码依据: `ExportDataWizardModel.ExportDataToCsvFilesAsync` 是
-`for (offset=0; offset<totalRows; offset+=10000) { EVALUATE TOPNSKIP(10000, offset, 'T') }`, 每批一个新请求；
+`for (offset=0; offset<totalRows; offset+=10000) { EVALUATE TOPNSKIP(10000, offset, 'T') }`, 每批一个新请求;
 而 `ResultsTargetTextFile` 是拿一个 reader, `while(reader.Read())` 直接写文件, **没有分批**.
 
 **如果 B 比 A 快一个数量级, 诊断就确认了**: 慢在分批扫表, 不在 C#、不在 ADOMD、不在 CSV 写出.Rust 版的价值 = 把 B 这种"单请求"做成稳定、正确、能并行、内存恒定的工具.
@@ -60,15 +60,15 @@ dscmd csv C:\temp\b.csv -s localhost:PORT -d "<GUID>" -q "EVALUATE 'Sales'"
 | 原理 | 端口发现 → TCP → DIME 分帧 → 认证 → XMLA `Execute` → 流式解析 rowset → CSV | 解 ZIP → 解 XPress9 → 解析 ABF → 读 `metadata.sqlitedb` → 按列解 `.idf / .idfmeta / .dictionary / .hidx` → 拼行 → CSV |
 | 需要开 Desktop | 是(文件必须在 Desktop 里打开) | **否**, 只要文件 |
 | 能跑 DAX | 能(任意 `EVALUATE`) | 不能, 只能按列 dump |
-| 数据保真 | 与 Desktop 一致(计算列/计算表/RLS 语义都走引擎) | 仅导入表；计算列/表在 VertiPaq 里能读到, 但类型与格式要自己还原；RLS 行不参与；DirectQuery 表**没有本地数据** |
+| 数据保真 | 与 Desktop 一致(计算列/计算表/RLS 语义都走引擎) | 仅导入表;计算列/表在 VertiPaq 里能读到, 但类型与格式要自己还原;RLS 行不参与;DirectQuery 表**没有本地数据** |
 | 行顺序 | DAX 输出顺序 | **存储顺序**(VertiPaq 为压缩会重排), 与 Desktop 看到的不同 |
 | 难度 | ★★★★(协议层是硬骨头) | ★★★★★(格式层, 但有公开文档和 Python 参考实现) |
 | 跨平台 | Windows only | 可跨平台(CI/批处理有优势) |
 | 估时 | 2–3 周 | 再 1.5–2 周 |
 
-**建议先 A.** 保真度无争议(你要的是"和 Desktop 里一样的数据"), 而且同一套 DAX 流式通道以后想加"查询导出"可以直接复用；协议是 Microsoft 公开规范, 不是逆向.
+**建议先 A.** 保真度无争议(你要的是"和 Desktop 里一样的数据"), 而且同一套 DAX 流式通道以后想加"查询导出"可以直接复用;协议是 Microsoft 公开规范, 不是逆向.
 
-**B 是补位**: 不想开 Desktop、要在 Linux/CI 批量跑、或模型大到引擎单次结果集装不下时用.B 不是玄学——`PBIXRay` 这个 Python 库已经把整条格式链路(XPress9 → ABF → sqlitedb → idf 解码 → 按段流式出表)跑通并写了文档, 可行性已被证明；Rust 版等于重写它, 工作量大但可估.
+**B 是补位**: 不想开 Desktop、要在 Linux/CI 批量跑、或模型大到引擎单次结果集装不下时用.B 不是玄学——`PBIXRay` 这个 Python 库已经把整条格式链路(XPress9 → ABF → sqlitedb → idf 解码 → 按段流式出表)跑通并写了文档, 可行性已被证明;Rust 版等于重写它, 工作量大但可估.
 
 ---
 
@@ -81,10 +81,10 @@ dscmd csv C:\temp\b.csv -s localhost:PORT -d "<GUID>" -q "EVALUATE 'Sales'"
    ...\AnalysisServicesWorkspaces\AnalysisServicesWorkspace*\Data\
        msmdsrv.port.txt   ← 端口
        msmdsrv.pid.txt    ← pid, 用它反查是哪个 pbix(Get-CimInstance Win32_Process 取命令行)
-   多实例时按 pid/启动时间挑；也支持 --port 手动指定
+   多实例时按 pid/启动时间挑;也支持 --port 手动指定
 
 2) TCP → GSS-API 握手(NTLM / Negotiate, 用 sspi crate)
-   本地回环 + 同用户, NTLM 通常能过；若实例要求加密, 后续每条 DIME 记录的数据段
+   本地回环 + 同用户, NTLM 通常能过;若实例要求加密, 后续每条 DIME 记录的数据段
    走 sspi 的 wrap/unwrap(NTLM 下是 RC4 + 签名, sspi 已有, 不用自己写密码学)
 
 3) Discover(建议做): 取 catalog 名
@@ -132,15 +132,15 @@ match reader.read_event_into(&mut buf)? {
 
 四个必须注意: 
 
-1. 用 **local name** 匹配, 别把 `xsd:` 前缀写死；
-2. 值**原样透传**到 CSV——XMLA 返回的本来就是格式化好的字符串(日期 ISO、小数点由 `Culture` 决定), 不要 `parse::<f64>()` 再格式化, 既慢又引入精度与本地化差异；
-3. 列数按 schema 校验, 不是数第一行有几个 `<c>`；
+1. 用 **local name** 匹配, 别把 `xsd:` 前缀写死;
+2. 值**原样透传**到 CSV——XMLA 返回的本来就是格式化好的字符串(日期 ISO、小数点由 `Culture` 决定), 不要 `parse::<f64>()` 再格式化, 既慢又引入精度与本地化差异;
+3. 列数按 schema 校验, 不是数第一行有几个 `<c>`;
 4. 响应可能含**多个 `<root>`**(一条查询多个 `EVALUATE`), 按 root 计数分文件.
 
 ### 4.4 并发与批策略
 
-- 表间并发: `tokio::Semaphore`, 默认 2(本地引擎核数有限, 开多了互相抢)；每表独立连接.
-- `--batch-rows 0`(默认)单请求；`--batch-rows N` 只在引擎报内存/结果集超限时用, 捕获 Fault 后自动减半并从已导出行数续跑, 写 `.part` + manifest.
+- 表间并发: `tokio::Semaphore`, 默认 2(本地引擎核数有限, 开多了互相抢);每表独立连接.
+- `--batch-rows 0`(默认)单请求;`--batch-rows N` 只在引擎报内存/结果集超限时用, 捕获 Fault 后自动减半并从已导出行数续跑, 写 `.part` + manifest.
 - `--legacy-paging` 开关保留(对齐 DaxStudio 的 1 万行行为), 只在排查兼容问题时用.
 
 ---
@@ -151,17 +151,17 @@ match reader.read_event_into(&mut buf)? {
 
 | 成因 | 现象 | 处理 |
 |---|---|---|
-| 字段含 **CR / LF**(多行文本、备注、地址) | 下游按行切 → 后面全部串位 | 该字段整体加引号；`--sanitize-newlines` 可替换成空格 |
-| 字段含分隔符 `,`(或本地化后的 `;`) | 列数变多 | 命中即加引号；**分隔符固定 `,`**, 不跟 locale 走 |
+| 字段含 **CR / LF**(多行文本、备注、地址) | 下游按行切 → 后面全部串位 | 该字段整体加引号;`--sanitize-newlines` 可替换成空格 |
+| 字段含分隔符 `,`(或本地化后的 `;`) | 列数变多 | 命中即加引号;**分隔符固定 `,`**, 不跟 locale 走 |
 | 字段含双引号 | 引号失配, 解析炸 | 双写转义 |
 | 首尾有空格/制表符 | 被 trim 或对齐错乱 | 字符串列一律加引号 |
 | 混写 CRLF 与 LF | 不同解析器行为不一致 | 统一 EOL, 默认 CRLF |
-| UTF-16 无 BOM | 被当 UTF-8 读, 整片乱码 | 默认 UTF-8 无 BOM；`--encoding utf16` 时**强制写 BOM** |
+| UTF-16 无 BOM | 被当 UTF-8 读, 整片乱码 | 默认 UTF-8 无 BOM;`--encoding utf16` 时**强制写 BOM** |
 | `TOPNSKIP` 分页无排序保证 | 行重复/缺失(不是错位, 但同样破坏"行数=表行数") | 默认单请求, 从根上不存在 |
 
 两道保险: 
 
-1. **逐行列数断言**: 写入时校验 `cells.len() == ncols`, 不匹配立刻报错并把原始行 dump 到 `*.bad.log`, 绝不静默错位；
+1. **逐行列数断言**: 写入时校验 `cells.len() == ncols`, 不匹配立刻报错并把原始行 dump 到 `*.bad.log`, 绝不静默错位;
 2. **`--verify` 校验模式**: 写完后重新真解析一遍 CSV(处理引号内的换行), 核对每行列数一致、行数与引擎返回一致.
 
 writer 本身(约 100 行, 比任何 CSV 库都快, 行为完全可控): 
@@ -233,9 +233,9 @@ fn write_row(&mut self, cells: &[&str]) -> io::Result<()> {
 
 ## 8. 风险
 
-1. **GSS-API seal/unseal 是最大不确定项**.先试"连接级认证、不加密载荷"；实例拒绝再加 wrap/unwrap(`sspi` 有现成接口).真卡住时的降级方案是装 IIS + `msmdpump.dll` 走 HTTP, 代价是部署重.
-2. **Windows only**(本地引擎决定, 绕不开；M5 才可能跨平台).
-3. **契约污染**: Desktop 小版本基本不动传输层, 但 BXML 细节偶有变化；纯文本 XML 路径更稳.
+1. **GSS-API seal/unseal 是最大不确定项**.先试"连接级认证、不加密载荷";实例拒绝再加 wrap/unwrap(`sspi` 有现成接口).真卡住时的降级方案是装 IIS + `msmdpump.dll` 走 HTTP, 代价是部署重.
+2. **Windows only**(本地引擎决定, 绕不开;M5 才可能跨平台).
+3. **契约污染**: Desktop 小版本基本不动传输层, 但 BXML 细节偶有变化;纯文本 XML 路径更稳.
 4. **DirectQuery 模型**: 数据不在本地, 路线 A 能查但受源端限制, 路线 B 无数据可导.
 5. **与 DaxStudio 输出不完全一致**: 它会清洗列名(去方括号)、按 locale 格式化日期.提供 `--compat daxstudio`, 别默认开.
 6. **许可证**: DaxStudio 是 MS-RL, 按 Microsoft 公开规范独立实现协议, 不要逐文件翻译其代码.
@@ -246,8 +246,8 @@ fn write_row(&mut self, cells: &[&str]) -> io::Result<()> {
 
 改 DaxStudio 三处, 编译一次: 
 
-- `ExportDataWizardModel`: `MaxBatchSize` 从 `10000` 提到 `500000`；
-- 单元格循环把 `reader.GetFieldType(i)` 提到循环外缓存(现在每格都在调)；
+- `ExportDataWizardModel`: `MaxBatchSize` 从 `10000` 提到 `500000`;
+- 单元格循环把 `reader.GetFieldType(i)` 提到循环外缓存(现在每格都在调);
 - `StreamWriter` 外套 `BufferedStream(1MB)`, 并显式设 `csvWriter.Configuration.NewLine = CRLF`.
 
 通常能拿 5–20 倍且不改架构.Rust 版真正多出来的是: 不依赖 .NET/ADOMD、单二进制、内存恒定、能并行、能出 parquet、以后能接 GUI(比如你熟的 GPUI).

@@ -1,7 +1,7 @@
-//! 后台工作线程。
+//! 后台工作线程.
 //!
 //! 解压一个 2.2 GB 的 pbix 要十几秒, 导出上亿行要一分多钟, 这些都放在一条独立线程上,
-//! 主线程只做渲染。线程里持有已加载的模型, 所以"先预览表再导出"不会重复解压。
+//! 主线程只做渲染.线程里持有已加载的模型, 所以"先预览表再导出"不会重复解压.
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -105,7 +105,7 @@ impl Worker {
         let _ = self.commands.send(command);
     }
 
-    /// 取走当前所有待处理事件; 没有新事件时返回空。
+    /// 取走当前所有待处理事件; 没有新事件时返回空.
     pub fn drain(&self) -> Vec<Event> {
         let rx = match self.events.lock() {
             Ok(rx) => rx,

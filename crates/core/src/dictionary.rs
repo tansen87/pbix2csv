@@ -1,6 +1,6 @@
-//! 字符串字典（S5）：`.dictionary` 的页结构 + 规范 Huffman 解码。
+//! 字符串字典(S5): `.dictionary` 的页结构 + 规范 Huffman 解码.
 //!
-//! 结构（Kaitai，`ColumnDataDictionary`）：
+//! 结构(Kaitai, `ColumnDataDictionary`): 
 //!
 //! ```text
 //! s32 dictionary_type        // 0=long, 1=real, 2=string
@@ -18,19 +18,19 @@
 //!          DictionaryRecordHandlesVector: u64 n, u32 elem_size(=8), n × (u32 bit_offset, u32 page_id)
 //! ```
 //!
-//! 数据 ID 从 3 开始（2 是 NULL 哨兵）。页按顺序解码，页内按 handle 的位偏移切分。
+//! 数据 ID 从 3 开始(2 是 NULL 哨兵).页按顺序解码, 页内按 handle 的位偏移切分.
 
 use pbix2csv_xmhuffman::Charset;
 
 use crate::{Error, Result};
 
-/// VertiPaq 的第一个真实数据 ID。
+/// VertiPaq 的第一个真实数据 ID.
 pub const XM_FIRST_DATA_ID: i64 = 3;
 
 const CHARSET_BASED: u32 = 0x000a_ba91; // 单字节字符集 Huffman
-const CHARSET_GENERAL: u32 = 0x000a_ba92; // 通用 Huffman，字节序列为 UTF-16LE
+const CHARSET_GENERAL: u32 = 0x000a_ba92; // 通用 Huffman, 字节序列为 UTF-16LE
 
-/// 解码好的字符串字典，`values[0]` 对应数据 ID 3。
+/// 解码好的字符串字典, `values[0]` 对应数据 ID 3.
 pub struct StringDictionary {
     pub values: Vec<String>,
 }
@@ -44,7 +44,7 @@ impl StringDictionary {
     }
 }
 
-/// 字典里的一个标量值。
+/// 字典里的一个标量值.
 #[derive(Debug, Clone, Copy)]
 pub enum Value<'a> {
     Int(i64),
@@ -52,10 +52,10 @@ pub enum Value<'a> {
     Text(&'a str),
 }
 
-/// `.dictionary` 的统一形态。
+/// `.dictionary` 的统一形态.
 ///
-/// 不只有字符串列有字典：数值列（Double / Decimal / DateTime）也会走字典，
-/// 此时 `.idf` 里存的是"第几个值"，字典里才是真正的数。
+/// 不只有字符串列有字典: 数值列(Double / Decimal / DateTime)也会走字典, 
+/// 此时 `.idf` 里存的是"第几个值", 字典里才是真正的数.
 pub enum Dictionary {
     Text(StringDictionary),
     Int(Vec<i64>),
@@ -88,7 +88,7 @@ impl Dictionary {
         self.len() == 0
     }
 
-    /// 数据 ID → 值；ID 小于 3（含 NULL 哨兵）或越界都返回 None。
+    /// 数据 ID → 值;ID 小于 3(含 NULL 哨兵)或越界都返回 None.
     pub fn lookup(&self, id: i64) -> Option<Value<'_>> {
         if id < XM_FIRST_DATA_ID {
             return None;
@@ -102,9 +102,9 @@ impl Dictionary {
     }
 }
 
-/// 数值字典：`s32 type` + 6 个保留字段 + `count` + 两个字段 + `count × 8 字节`。
+/// 数值字典: `s32 type` + 6 个保留字段 + `count` + 两个字段 + `count × 8 字节`.
 ///
-/// 实测（`s6_types.pbix`）：
+/// 实测(`s6_types.pbix`): 
 /// ```text
 /// 0   s32 type          0=long(i64) 1=real(f64)
 /// 4   6 × s32           保留 / 未解
@@ -113,7 +113,7 @@ impl Dictionary {
 /// 36  i32 elem_size     恒为 8
 /// 40  count 个值
 /// ```
-/// 23 MB 的日期字典同样满足 `40 + count*8 == 文件长度`。
+/// 23 MB 的日期字典同样满足 `40 + count*8 == 文件长度`.
 fn parse_numeric_dictionary(bytes: &[u8], ty: i32) -> Result<Dictionary> {
     if bytes.len() < 40 {
         return Err(Error::Format("数值字典太短".into()));
@@ -123,10 +123,10 @@ fn parse_numeric_dictionary(bytes: &[u8], ty: i32) -> Result<Dictionary> {
     let elem = i32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]);
 
     if count < 0 {
-        return Err(Error::Format(format!("数值字典条目数为负：{count}")));
+        return Err(Error::Format(format!("数值字典条目数为负: {count}")));
     }
     if elem != 8 {
-        return Err(Error::Format(format!("数值字典元素宽度异常：{elem}")));
+        return Err(Error::Format(format!("数值字典元素宽度异常: {elem}")));
     }
 
     let count = count as usize;
@@ -135,7 +135,7 @@ fn parse_numeric_dictionary(bytes: &[u8], ty: i32) -> Result<Dictionary> {
         .ok_or_else(|| Error::Format("数值字典长度溢出".into()))?;
     if end > bytes.len() {
         return Err(Error::Format(format!(
-            "数值字典越界：需要 {end} 字节，实际 {} 字节",
+            "数值字典越界: 需要 {end} 字节, 实际 {} 字节",
             bytes.len()
         )));
     }
@@ -166,7 +166,7 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
     let dictionary_type = cur.i32()?;
     if dictionary_type != 2 {
         return Err(Error::Unsupported(format!(
-            "字典类型 {dictionary_type} 不是字符串字典（0=long, 1=real, 2=string）"
+            "字典类型 {dictionary_type} 不是字符串字典(0=long, 1=real, 2=string)"
         )));
     }
 
@@ -180,7 +180,7 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
     let page_count = cur.i64()?;
 
     if page_count < 0 || page_count > 10_000_000 {
-        return Err(Error::Format(format!("字典页数异常：{page_count}")));
+        return Err(Error::Format(format!("字典页数异常: {page_count}")));
     }
 
     struct Page {
@@ -242,12 +242,12 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
         pages.push(page);
     }
 
-    // 记录句柄：(位偏移, 页号)
+    // 记录句柄: (位偏移, 页号)
     let handle_count = cur.u64()? as usize;
     let elem_size = cur.u32()?;
     if elem_size != 8 {
         return Err(Error::Format(format!(
-            "记录句柄元素大小应为 8，实际 {elem_size}"
+            "记录句柄元素大小应为 8, 实际 {elem_size}"
         )));
     }
     let raw = cur.take(handle_count * 8)?;
@@ -283,7 +283,7 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
                 }
             } else {
                 return Err(Error::Unsupported(format!(
-                    "未知的字典字符集标识：0x{:08x}",
+                    "未知的字典字符集标识: 0x{:08x}",
                     page.charset_type_id
                 )));
             };
@@ -295,17 +295,17 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
                 page.total_bits,
                 charset,
             )
-            .map_err(|e| Error::Format(format!("Huffman 解码失败：{e}")))?;
+            .map_err(|e| Error::Format(format!("Huffman 解码失败: {e}")))?;
             values.extend(decoded);
         } else {
-            // 未压缩页：UTF-16LE 字符串，NUL 分隔
+            // 未压缩页: UTF-16LE 字符串, NUL 分隔
             let text = decode_utf16le(&page.chars);
             let mut parts: Vec<&str> = text.split('\0').collect();
             if parts.last() == Some(&"") {
                 parts.pop();
             }
             if page.string_count != 0 && parts.len() as u64 != page.string_count {
-                // 以声明数量为准，多截少补空，避免后续数据 ID 整体错位
+                // 以声明数量为准, 多截少补空, 避免后续数据 ID 整体错位
                 parts.resize(page.string_count as usize, "");
             }
             values.extend(parts.into_iter().map(|s| s.to_string()));
@@ -341,7 +341,7 @@ impl<'a> Cur<'a> {
             .ok_or_else(|| Error::Format("偏移溢出".into()))?;
         let slice = self.buf.get(self.pos..end).ok_or_else(|| {
             Error::Format(format!(
-                "字典读取越界：需要 {n} 字节，剩余 {}",
+                "字典读取越界: 需要 {n} 字节, 剩余 {}",
                 self.buf.len().saturating_sub(self.pos)
             ))
         })?;
@@ -353,7 +353,7 @@ impl<'a> Cur<'a> {
         let got = self.take(tag.len())?;
         if got != tag {
             return Err(Error::Format(format!(
-                "字典标记不匹配：期望 {:02x?}，实际 {:02x?}",
+                "字典标记不匹配: 期望 {:02x?}, 实际 {:02x?}",
                 tag, got
             )));
         }

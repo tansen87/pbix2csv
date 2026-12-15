@@ -114,7 +114,7 @@ pub fn list_entries(path: &Path) -> Result<Vec<EntryInfo>> {
 
 /// 在 DataModel 条目上执行一段只进不出的读取.
 ///
-/// 返回值里不携带 reader, 避免自引用；同时也逼着调用方一次读完需要的部分.
+/// 返回值里不携带 reader, 避免自引用;同时也逼着调用方一次读完需要的部分.
 pub fn with_datamodel<T>(
     path: &Path,
     f: impl FnOnce(u64, &mut dyn Read) -> Result<T>,

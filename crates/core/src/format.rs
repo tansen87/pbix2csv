@@ -1,8 +1,8 @@
-//! 类型 → 文本（S6）。
+//! 类型 → 文本(S6).
 //!
-//! 目前只有日期部分能确定：`.idf` 里日期列存的是数值，具体是"OLE 日序"还是
-//! "100 纳秒刻度"要等真实样本确认，所以两种换算都实现好、各自有测试，
-//! 等拿到带类型的 pbix 再决定接线哪一个。
+//! 目前只有日期部分能确定: `.idf` 里日期列存的是数值, 具体是"OLE 日序"还是
+//! "100 纳秒刻度"要等真实样本确认, 所以两种换算都实现好、各自有测试, 
+//! 等拿到带类型的 pbix 再决定接线哪一个.
 
 use crate::dictionary::Value;
 use crate::metadata::AmoType;
@@ -12,10 +12,10 @@ const MS_PER_DAY: i64 = SECS_PER_DAY * 1000;
 /// 1899-12-30 到 1970-01-01 的天数
 const OLE_TO_UNIX_DAYS: i64 = 25_569;
 
-/// 1899-12-30 起的天数 → 公历年月日。
+/// 1899-12-30 起的天数 → 公历年月日.
 ///
-/// Howard Hinnant 的 civil_from_days，纯整数运算，对负数天也成立。
-/// 注意它的基准是 1970-01-01, 而 1970-01-01 是 OLE 的第 25569 天, 所以先减掉。
+/// Howard Hinnant 的 civil_from_days, 纯整数运算, 对负数天也成立.
+/// 注意它的基准是 1970-01-01, 而 1970-01-01 是 OLE 的第 25569 天, 所以先减掉.
 pub fn days_to_civil(z: i64) -> (i64, u32, u32) {
     let z = z - OLE_TO_UNIX_DAYS + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -29,7 +29,7 @@ pub fn days_to_civil(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// 统一到"毫秒"再拆分：进位由 `div_euclid` 处理，不会出现 24 点或 60 秒。
+/// 统一到"毫秒"再拆分: 进位由 `div_euclid` 处理, 不会出现 24 点或 60 秒.
 fn render(total_ms: i128) -> String {
     let day = total_ms.div_euclid(MS_PER_DAY as i128) as i64;
     let rem = total_ms.rem_euclid(MS_PER_DAY as i128) as i64;
@@ -46,23 +46,23 @@ fn render(total_ms: i128) -> String {
     }
 }
 
-/// OLE Automation 日序（1899-12-30 起的天数，小数是当天的时刻）→ 文本。
+/// OLE Automation 日序(1899-12-30 起的天数, 小数是当天的时刻)→ 文本.
 ///
-/// 先换算成整数毫秒再拆，避免 `0.127835648149` 这种浮点尾巴直接取模产生
-/// `03:04:04.999` 的抖动。
+/// 先换算成整数毫秒再拆, 避免 `0.127835648149` 这种浮点尾巴直接取模产生
+/// `03:04:04.999` 的抖动.
 pub fn ole_days_to_text(days: f64) -> String {
     render((days * MS_PER_DAY as f64).round() as i128)
 }
 
-/// 100 纳秒刻度（1899-12-30 起）→ 文本。
+/// 100 纳秒刻度(1899-12-30 起)→ 文本.
 pub fn ticks_to_text(ticks: i64) -> String {
     render((ticks as i128).div_euclid(10_000).try_into().unwrap_or(0))
 }
 
-/// Decimal 的存储是"放大 10^4 的整数"（`1234.5678` → `12345678`）。
+/// Decimal 的存储是"放大 10^4 的整数"(`1234.5678` → `12345678`).
 ///
-/// 输出最短精确形态：不补尾零，所以 `12345.6700` 写成 `12345.67`，
-/// 而 `0.0001` 保留四位。
+/// 输出最短精确形态: 不补尾零, 所以 `12345.6700` 写成 `12345.67`, 
+/// 而 `0.0001` 保留四位.
 pub fn decimal_text(raw: i64) -> String {
     let neg = raw < 0;
     let abs = raw.unsigned_abs();
@@ -81,7 +81,7 @@ pub fn decimal_text(raw: i64) -> String {
     s
 }
 
-/// 浮点转文本：最短往返、不用科学计数法、不补尾零。
+/// 浮点转文本: 最短往返、不用科学计数法、不补尾零.
 pub fn float_text(v: f64) -> String {
     if v == v.trunc() && v.abs() < 9.0e15 {
         return format!("{}", v as i64);
@@ -89,9 +89,9 @@ pub fn float_text(v: f64) -> String {
     format!("{v}")
 }
 
-/// 按列类型把一个标量渲染成 CSV 里的文本。
+/// 按列类型把一个标量渲染成 CSV 里的文本.
 ///
-/// 这是 S6 的出口：所有类型最终都变成字符串，CSV 里没有类型可言。
+/// 这是 S6 的出口: 所有类型最终都变成字符串, CSV 里没有类型可言.
 pub fn render_value(ty: AmoType, v: Value<'_>) -> String {
     match (ty, v) {
         (AmoType::String, Value::Text(s)) => s.to_string(),
@@ -105,7 +105,7 @@ pub fn render_value(ty: AmoType, v: Value<'_>) -> String {
         (AmoType::DateTime, Value::Int(i)) => ticks_to_text(i),
         (AmoType::Bool, Value::Int(i)) => bool_text(i != 0),
         (AmoType::Bool, Value::Real(f)) => bool_text(f != 0.0),
-        // 类型和值对不上时宁可直接吐原值，也不要丢数据
+        // 类型和值对不上时宁可直接吐原值, 也不要丢数据
         (_, Value::Text(s)) => s.to_string(),
         (_, Value::Int(i)) => i.to_string(),
         (_, Value::Real(f)) => float_text(f),
@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn 日序换算() {
-        // 期望值由 Python 的 datetime 算出，不是手推
+        // 期望值由 Python 的 datetime 算出, 不是手推
         assert_eq!(ole_days_to_text(0.0), "1899-12-30 00:00:00");
         assert_eq!(ole_days_to_text(2.0), "1900-01-01 00:00:00");
         assert_eq!(ole_days_to_text(36585.0), "2000-02-29 00:00:00");
@@ -166,7 +166,7 @@ mod tests {
         let near = day + (MS_PER_DAY as f64 - 1.4) / MS_PER_DAY as f64;
         assert_eq!(ole_days_to_text(near), "2026-01-02 23:59:59.999");
 
-        // 86399999.6 ms 进位成次日 00:00:00，且不能出现 "24:00:00"
+        // 86399999.6 ms 进位成次日 00:00:00, 且不能出现 "24:00:00"
         let over = day + (MS_PER_DAY as f64 - 0.4) / MS_PER_DAY as f64;
         assert_eq!(ole_days_to_text(over), "2026-01-03 00:00:00");
     }

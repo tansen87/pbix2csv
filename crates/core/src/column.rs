@@ -1,6 +1,6 @@
-//! 列数据解码（S4）：`.idfmeta` 段表 + `.idf` 的 RLE/位打包 + 值编码。
+//! 列数据解码(S4): `.idfmeta` 段表 + `.idf` 的 RLE/位打包 + 值编码.
 //!
-//! `.idfmeta`（每个分区一个，Kaitai 结构，见参考实现 `IdfmetaParser`）：
+//! `.idfmeta`(每个分区一个, Kaitai 结构, 见参考实现 `IdfmetaParser`): 
 //!
 //! ```text
 //! "<1:CP\0" u8 n
@@ -17,21 +17,21 @@
 //! [可选] SDOs: "<1:SDOs\0" n × CSDOs("<1:CSDOs\0" i64 size, i64 offset …) "SDOs:1>\0"
 //! ```
 //!
-//! `.idf`（顺序排列的段）：
+//! `.idf`(顺序排列的段): 
 //!
 //! ```text
 //! u64 primary_count
 //! primary_count × { u32 data_value, u32 repeat_value }
 //! u64 sub_count
-//! sub_count × u64（位打包的 64 位字）
+//! sub_count × u64(位打包的 64 位字)
 //! ```
 //!
-//! 解码规则（RLE + 位打包混合）：
-//! - `data_value + 已消费的位打包个数 == 0xFFFFFFFF` 时，这一段取位打包流；
-//! - 否则把 `data_value` 重复 `repeat_value` 次（重复次数按段声明的 records 截断）。
+//! 解码规则(RLE + 位打包混合): 
+//! - `data_value + 已消费的位打包个数 == 0xFFFFFFFF` 时, 这一段取位打包流;
+//! - 否则把 `data_value` 重复 `repeat_value` 次(重复次数按段声明的 records 截断).
 //!
-//! 值编码列（没有 `.dictionary` 的数值列）用 `value = (id + BaseId) / Magnitude`，
-//! `id == 2` 是 NULL 哨兵。
+//! 值编码列(没有 `.dictionary` 的数值列)用 `value = (id + BaseId) / Magnitude`, 
+//! `id == 2` 是 NULL 哨兵.
 
 use crate::abf::Abf;
 use crate::dictionary::{Dictionary, Value};
@@ -39,15 +39,15 @@ use crate::format::render_value;
 use crate::metadata::ColumnInfo;
 use crate::{Error, Result};
 
-/// VertiPaq 里 NULL 的数据 ID 哨兵。
+/// VertiPaq 里 NULL 的数据 ID 哨兵.
 pub const XM_DATA_ID_NULL: i64 = 2;
 
-/// 位打包用的结束哨兵。
+/// 位打包用的结束哨兵.
 const BITPACK_SENTINEL: u64 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone, Default)]
 pub struct SegmentMeta {
-    /// 该段的行数（`CS.records`，u64）
+    /// 该段的行数(`CS.records`, u64)
     pub records: u64,
     pub base_id: u64,
     pub compression_class: u32,
@@ -76,7 +76,7 @@ pub struct IdfSegment {
 pub fn parse_idfmeta(bytes: &[u8]) -> Result<Vec<SegmentMeta>> {
     let mut cur = Cur::new(bytes);
     cur.expect(b"<1:CP\0")?;
-    // 注意：Kaitai 的 u8 是 8 字节，不是 1 字节
+    // 注意: Kaitai 的 u8 是 8 字节, 不是 1 字节
     let n = cur.u64()? as usize;
 
     let mut segments = Vec::with_capacity(n);
@@ -85,7 +85,7 @@ pub fn parse_idfmeta(bytes: &[u8]) -> Result<Vec<SegmentMeta>> {
     }
     cur.expect(b"CP:1>\0")?;
 
-    // 可选的 SDOs：给出每段在 .idf 里的偏移与长度
+    // 可选的 SDOs: 给出每段在 .idf 里的偏移与长度
     if cur.remaining() >= 8 {
         cur.expect(b"<1:SDOs\0")?;
         for seg in segments.iter_mut() {
@@ -159,7 +159,7 @@ fn parse_cs(cur: &mut Cur, is_subsegment: bool) -> Result<SegmentMeta> {
     Ok(meta)
 }
 
-/// 压缩类 ID → 位宽（703030 是基准）。
+/// 压缩类 ID → 位宽(703030 是基准).
 fn bit_width(compression_class: u32, sub_compression_class: u32) -> u32 {
     fn one(c: u32) -> u32 {
         if (703031..=703040).contains(&c) {
@@ -194,7 +194,7 @@ pub fn parse_idf(bytes: &[u8]) -> Result<Vec<IdfSegment>> {
         let primary = cur.u64()?;
         if primary > 10_000_000 {
             return Err(Error::Format(format!(
-                "idf 段条目数异常：{primary}，可能不是 .idf"
+                "idf 段条目数异常: {primary}, 可能不是 .idf"
             )));
         }
         let mut entries = Vec::with_capacity(primary as usize);
@@ -216,9 +216,9 @@ pub fn parse_idf(bytes: &[u8]) -> Result<Vec<IdfSegment>> {
     Ok(segments)
 }
 
-/// 把一段 RLE + 位打包混合解码成数据 ID。
+/// 把一段 RLE + 位打包混合解码成数据 ID.
 pub fn decode_segment_ids(seg: &IdfSegment, meta: &SegmentMeta) -> Vec<i64> {
-    // 有 NULL 的段以 NULL 哨兵为基准，其余以本段最小 ID 为基准
+    // 有 NULL 的段以 NULL 哨兵为基准, 其余以本段最小 ID 为基准
     let base = if meta.has_nulls {
         XM_DATA_ID_NULL
     } else {
@@ -247,7 +247,7 @@ pub fn decode_segment_ids(seg: &IdfSegment, meta: &SegmentMeta) -> Vec<i64> {
             let take = count.min(bitpacked.len().saturating_sub(bp_offset as usize) as u64);
             let start = bp_offset as usize;
             out.extend_from_slice(&bitpacked[start..start + take as usize]);
-            // 位打包流不够时用最后一个值补齐，避免长度错位
+            // 位打包流不够时用最后一个值补齐, 避免长度错位
             if take < count {
                 let fill = bitpacked.last().copied().unwrap_or(base);
                 out.extend(std::iter::repeat(fill).take((count - take) as usize));
@@ -266,7 +266,7 @@ fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
         return Vec::new();
     }
 
-    // 退化编码：单个全零字表示整段都等于基准值
+    // 退化编码: 单个全零字表示整段都等于基准值
     if words.len() == 1 && words[0] == 0 {
         return vec![base];
     }
@@ -292,11 +292,11 @@ fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
 // 值编码列
 // ---------------------------------------------------------------------------
 
-/// 从 `.idf` 的当前位置读一个段，并把游标推进到下一段起点。
+/// 从 `.idf` 的当前位置读一个段, 并把游标推进到下一段起点.
 ///
-/// `.idf` 是段顺序排列的，所以流式导出用游标按需取段即可，
-/// 不需要把整个文件（大模型几百 MB）切成结构体常驻内存。
-/// 实测 SDOs 里的 `segment_data_size` 可能是 0，不能依赖它切分。
+/// `.idf` 是段顺序排列的, 所以流式导出用游标按需取段即可, 
+/// 不需要把整个文件(大模型几百 MB)切成结构体常驻内存.
+/// 实测 SDOs 里的 `segment_data_size` 可能是 0, 不能依赖它切分.
 pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegment>> {
     if *pos >= bytes.len() {
         return Ok(None);
@@ -305,7 +305,7 @@ pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegme
     let mut cur = Cur::at(bytes, *pos);
     let primary = cur.u64()?;
     if primary > 10_000_000 {
-        return Err(Error::Format(format!("idf 段条目数异常：{primary}")));
+        return Err(Error::Format(format!("idf 段条目数异常: {primary}")));
     }
 
     let mut entries = Vec::with_capacity(primary as usize);
@@ -317,7 +317,7 @@ pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegme
 
     let sub = cur.u64()?;
     if sub > 100_000_000 {
-        return Err(Error::Format(format!("idf 位打包字数异常：{sub}")));
+        return Err(Error::Format(format!("idf 位打包字数异常: {sub}")));
     }
     let mut words = Vec::with_capacity(sub as usize);
     for _ in 0..sub {
@@ -328,12 +328,12 @@ pub fn next_idf_segment(bytes: &[u8], pos: &mut usize) -> Result<Option<IdfSegme
     Ok(Some(IdfSegment { entries, words }))
 }
 
-/// 值编码列的一个数据 ID 转文本；NULL 返回 None。
+/// 值编码列的一个数据 ID 转文本;NULL 返回 None.
 pub fn value_text(id: i64, base_id: i64, magnitude: f64) -> Option<String> {
     value_of(id, base_id, magnitude).map(format_number)
 }
 
-/// 解一列的所有数据 ID（多个分区按存储序拼接）。
+/// 解一列的所有数据 ID(多个分区按存储序拼接).
 fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64>> {
     if col.data_files.is_empty() || col.meta_files.is_empty() {
         return Err(Error::Format(format!("列 {} 没有 .idf/.idfmeta", col.name)));
@@ -357,7 +357,7 @@ fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64
 
         if segments.len() != metas.len() {
             return Err(Error::Format(format!(
-                "{} 与 {} 段数不一致：{} vs {}",
+                "{} 与 {} 段数不一致: {} vs {}",
                 idf_name,
                 meta_name,
                 segments.len(),
@@ -373,10 +373,10 @@ fn decode_column_ids(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<Vec<i64
     Ok(ids)
 }
 
-/// 解一列，统一输出为文本（CSV 的最终形态）。
+/// 解一列, 统一输出为文本(CSV 的最终形态).
 ///
-/// 有字典的列按字典取值（字符串字典 / 数值字典），否则走值编码
-/// `(id + BaseId) / Magnitude`。最终按列类型渲染（S6）。
+/// 有字典的列按字典取值(字符串字典 / 数值字典), 否则走值编码
+/// `(id + BaseId) / Magnitude`.最终按列类型渲染(S6).
 pub fn decode_column_text(
     abf: &Abf,
     data: &[u8],
@@ -393,7 +393,7 @@ pub fn decode_column_text(
         let ids = decode_column_ids(abf, data, col)?;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
-            // 字典缺失的 ID（含 NULL 哨兵 2）都落成空值
+            // 字典缺失的 ID(含 NULL 哨兵 2)都落成空值
             out.push(dict.lookup(id).map(|v| render_value(col.ty, v)));
         }
         return Ok(out);
@@ -409,7 +409,7 @@ pub fn decode_column_text(
         .collect())
 }
 
-/// 数值转文本：最短往返，不补尾零，不用千分位。
+/// 数值转文本: 最短往返, 不补尾零, 不用千分位.
 fn format_number(v: f64) -> String {
     if v == v.trunc() && v.abs() < 1e15 {
         format!("{}", v as i64)
@@ -418,7 +418,7 @@ fn format_number(v: f64) -> String {
     }
 }
 
-/// 解一列值编码（无字典）的数值，返回文本前的 f64 值；NULL 为 None。
+/// 解一列值编码(无字典)的数值, 返回文本前的 f64 值;NULL 为 None.
 pub fn decode_value_column(
     abf: &Abf,
     data: &[u8],
@@ -426,7 +426,7 @@ pub fn decode_value_column(
 ) -> Result<Vec<Option<f64>>> {
     if col.dictionary.is_some() {
         return Err(Error::Unsupported(format!(
-            "列 {} 有字典，S4 只做了值编码列（放 S5）",
+            "列 {} 有字典, S4 只做了值编码列(放 S5)",
             col.name
         )));
     }
@@ -441,7 +441,7 @@ pub fn decode_value_column(
         .collect())
 }
 
-/// 值编码列：数据 ID → 原始数值（已按 `Magnitude` 缩放）；NULL 为 None。
+/// 值编码列: 数据 ID → 原始数值(已按 `Magnitude` 缩放);NULL 为 None.
 pub fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {
     if id == XM_DATA_ID_NULL {
         return None;
@@ -454,7 +454,7 @@ pub fn value_of(id: i64, base_id: i64, magnitude: f64) -> Option<f64> {
     })
 }
 
-/// 诊断用：把第一段 idfmeta 与 idf 的解析结果打出来。
+/// 诊断用: 把第一段 idfmeta 与 idf 的解析结果打出来.
 pub fn inspect_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<String> {
     let mut s = String::new();
     let idf_name = col
@@ -522,7 +522,7 @@ pub fn inspect_column(abf: &Abf, data: &[u8], col: &ColumnInfo) -> Result<String
         let ids = decode_segment_ids(seg, m);
         let tail_start = 66.min(ids.len());
         s.push_str(&format!(
-            "       解码 {} 个 id，前 3 个={:?}，第 66..72 个={:?}\n",
+            "       解码 {} 个 id, 前 3 个={:?}, 第 66..72 个={:?}\n",
             ids.len(),
             &ids.iter().take(3).collect::<Vec<_>>(),
             &ids[tail_start..(tail_start + 6).min(ids.len())]
@@ -566,7 +566,7 @@ impl<'a> Cur<'a> {
         let slice = self
             .buf
             .get(self.pos..end)
-            .ok_or_else(|| Error::Format(format!("读取越界：需要 {n} 字节，剩 {}", self.remaining())))?;
+            .ok_or_else(|| Error::Format(format!("读取越界: 需要 {n} 字节, 剩 {}", self.remaining())))?;
         self.pos = end;
         Ok(slice)
     }
@@ -575,7 +575,7 @@ impl<'a> Cur<'a> {
         let got = self.take(tag.len())?;
         if got != tag {
             return Err(Error::Format(format!(
-                "标记不匹配：期望 {:?}，实际 {:?}",
+                "标记不匹配: 期望 {:?}, 实际 {:?}",
                 String::from_utf8_lossy(tag),
                 String::from_utf8_lossy(got)
             )));

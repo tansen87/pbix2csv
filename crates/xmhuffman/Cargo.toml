@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "VertiPaq 规范 Huffman 字符串解码器的 FFI 封装（C 内核来自 vendor/xmhuffman，MIT）"
+description = "VertiPaq 规范 Huffman 字符串解码器的 FFI 封装(C 内核来自 vendor/xmhuffman, MIT)"
 build = "build.rs"
 
 [dependencies]
