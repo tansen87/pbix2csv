@@ -3254,7 +3254,7 @@ impl PbixApp {
             let tix = table_ix.unwrap_or(0);
 
             // 悬停底色不顶到卡片边: 左边 8px 和表列表对齐, 右边多留 16px 给滚动条,
-            // 不然滑块会压在色块上; 内边距从 24 减到 16, 加上外边距还是 24, 文字仍和表头对齐
+            // 不然滑块会压在色块上
             let row = div()
                 .id(("column-row", col_ix))
                 .flex()
@@ -3263,7 +3263,8 @@ impl PbixApp {
                 .h_8()
                 .ml_2()
                 .mr_4()
-                .px_4()
+                .pl_4()
+                .pr_4()
                 .rounded(radius)
                 .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().muted))
@@ -3291,16 +3292,26 @@ impl PbixApp {
                 .child(
                     div()
                         .w_20()
+                        // 取消原来给"隐藏"标记预留的整条宽, 类型名右缘对齐表头
+                        // "隐藏列" 的列字; 标记本身只在隐藏列上内联出现
+                        .mr(px(-8.))
                         .text_right()
                         .text_xs()
                         .text_color(muted)
                         .child(col.ty.clone()),
                 )
-                .child(div().w_8().text_xs().text_color(muted).child(if col.hidden {
-                    "隐藏"
+                .children(if col.hidden {
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .w_8()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("隐藏"),
+                    )
                 } else {
-                    ""
-                }));
+                    None
+                });
 
             rows = rows.child(row);
         }
