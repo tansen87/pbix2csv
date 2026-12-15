@@ -2469,6 +2469,7 @@ impl PbixApp {
         let crlf = self.settings.crlf;
         let sanitize_space = self.settings.sanitize_space;
         let delimiter = self.settings.delimiter.clone();
+        let null_empty = self.settings.null_text.trim().is_empty();
         let null_input = self.null_input.clone();
         let weak = cx.entity().downgrade();
         let summary = self.csv_summary();
@@ -2615,7 +2616,12 @@ impl PbixApp {
                         ),
                     ])
                     .into_any_element(),
-                    "字段之间用这个字符隔开; 字段里出现同一字符时由引号保护",
+                    match delimiter.as_str() {
+                        "|" => "字段之间用竖线隔开",
+                        ";" => "字段之间用分号隔开",
+                        "^" => "字段之间用尖角号隔开",
+                        _ => "字段之间用逗号隔开",
+                    },
                 );
 
                 let quote_row = row(
@@ -2629,7 +2635,11 @@ impl PbixApp {
                         }),
                     ])
                     .into_any_element(),
-                    "仅必要时只给含分隔符, 换行或引号的字段套双引号",
+                    if quote_all {
+                        "每个字段都套一层双引号"
+                    } else {
+                        "只给含分隔符、换行或引号的字段加引号"
+                    },
                 );
 
                 let quote_char_row = row(
@@ -2667,7 +2677,11 @@ impl PbixApp {
                         }),
                     ])
                     .into_any_element(),
-                    "Windows 的默认换行; LF 是 Unix 换行",
+                    if crlf {
+                        "Windows 换行, 每行以 CRLF 结尾"
+                    } else {
+                        "Unix 换行, 每行以 LF 结尾"
+                    },
                 );
 
                 let sanitize_row = row(
@@ -2687,7 +2701,11 @@ impl PbixApp {
                         ),
                     ])
                     .into_any_element(),
-                    "字段里的 CR, LF, TAB 换成空格",
+                    if sanitize_space {
+                        "字段里的 CR、LF、TAB 换成空格"
+                    } else {
+                        "字段里的换行原样保留"
+                    },
                 );
 
                 let null_row = row(
@@ -2696,7 +2714,11 @@ impl PbixApp {
                         .w_full()
                         .child(Input::new(&null_input).small())
                         .into_any_element(),
-                    "空白单元格写成这段文字, 留空则什么都不写",
+                    if null_empty {
+                        "留空时空白单元格什么都不写"
+                    } else {
+                        "空白单元格写成这段文字"
+                    },
                 );
 
                 let now = format!(
