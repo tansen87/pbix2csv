@@ -117,71 +117,95 @@ impl Worker {
         }
         out
     }
+
+    /// 后台线程还在吗? 不在的话调用方得自己收尾, 不然界面会一直停在"导出中".
+    pub fn is_finished(&self) -> bool {
+        self._thread.is_finished()
+    }
 }
 
 fn run(commands: Receiver<Command>, events: Sender<Event>) {
     let mut loaded: Option<Loaded> = None;
 
     while let Ok(command) = commands.recv() {
-        match command {
-            Command::Open(path) => match open(&path) {
-                Ok(state) => {
-                    let tables = state
-                        .model
-                        .tables
-                        .iter()
-                        .filter(|t| !t.system)
-                        .map(|t| TableView {
-                            name: t.name.clone(),
-                            rows: t.rows,
-                            columns: t
-                                .columns
-                                .iter()
-                                .map(|c| ColumnView {
-                                    name: c.name.clone(),
-                                    ty: c.ty.label(),
-                                    hidden: c.hidden,
-                                })
-                                .collect(),
-                        })
-                        .collect::<Vec<_>>();
-                    loaded = Some(state);
-                    let _ = events.send(Event::Opened(tables));
+        // 线程里 panic 的话, 事件通道不会再有消息, 界面会一直停在"导出中";
+        // 所以每条命令都兜住 panic, 把它变成一条失败事件发回去
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle(&mut loaded, command, &events);
+        }));
+        if let Err(payload) = outcome {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "未知错误".to_string());
+            let _ = events.send(Event::Failed {
+                stage: "导出",
+                message: format!("后台线程崩溃: {message}"),
+            });
+        }
+    }
+}
+
+fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>) {
+    match command {
+        Command::Open(path) => match open(&path) {
+            Ok(state) => {
+                let tables = state
+                    .model
+                    .tables
+                    .iter()
+                    .filter(|t| !t.system)
+                    .map(|t| TableView {
+                        name: t.name.clone(),
+                        rows: t.rows,
+                        columns: t
+                            .columns
+                            .iter()
+                            .map(|c| ColumnView {
+                                name: c.name.clone(),
+                                ty: c.ty.label(),
+                                hidden: c.hidden,
+                            })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>();
+                *loaded = Some(state);
+                let _ = events.send(Event::Opened(tables));
+            }
+            Err(message) => {
+                *loaded = None;
+                let _ = events.send(Event::Failed {
+                    stage: "读取",
+                    message,
+                });
+            }
+        },
+
+        Command::Export {
+            table,
+            columns,
+            out,
+            cancel,
+            csv,
+        } => {
+            let Some(state) = loaded.as_ref() else {
+                let _ = events.send(Event::Failed {
+                    stage: "导出",
+                    message: "模型还没加载好".into(),
+                });
+                return;
+            };
+
+            match export(state, &table, columns, &out, cancel, csv, events) {
+                Ok(summary) => {
+                    let _ = events.send(Event::Exported(summary));
                 }
                 Err(message) => {
-                    loaded = None;
-                    let _ = events.send(Event::Failed {
-                        stage: "读取",
-                        message,
-                    });
-                }
-            },
-
-            Command::Export {
-                table,
-                columns,
-                out,
-                cancel,
-                csv,
-            } => {
-                let Some(state) = loaded.as_ref() else {
                     let _ = events.send(Event::Failed {
                         stage: "导出",
-                        message: "模型还没加载好".into(),
+                        message,
                     });
-                    continue;
-                };
-
-                match export(state, &table, columns, &out, cancel, csv, &events) {
-                    Ok(summary) => {
-                        let _ = events.send(Event::Exported(summary));
-                    }
-                    Err(message) => {
-                        let _ = events.send(Event::Failed {
-                            stage: "导出",
-                            message,
-                        });
-                    }
                 }
             }
         }

@@ -1212,6 +1212,20 @@ impl PbixApp {
 
                 let events = worker.drain();
                 if events.is_empty() {
+                    // 后台线程没了却没有任何终态事件: 别让界面一直转,
+                    // 补一条失败出来, 用户至少知道发生了什么
+                    if worker.is_finished() {
+                        let failed = vec![Event::Failed {
+                            stage: "导出",
+                            message: "后台线程已退出, 没有返回结果".into(),
+                        }];
+                        let finished = this
+                            .update(cx, |view, cx| view.on_events(failed, cx))
+                            .unwrap_or(true);
+                        if finished {
+                            break;
+                        }
+                    }
                     continue;
                 }
 

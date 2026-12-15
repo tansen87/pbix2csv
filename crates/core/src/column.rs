@@ -244,13 +244,16 @@ pub fn decode_segment_ids(seg: &IdfSegment, meta: &SegmentMeta) -> Vec<i64> {
         }
 
         if data_value as u64 + bp_offset == BITPACK_SENTINEL {
-            let take = count.min(bitpacked.len().saturating_sub(bp_offset as usize) as u64);
-            let start = bp_offset as usize;
-            out.extend_from_slice(&bitpacked[start..start + take as usize]);
+            // 位打包流可能比声明的行数短, 甚至已经走过头: 起点要夹在流长度内,
+            // 否则 `bitpacked[start..]` 会越界 panic(整条导出线程会被这个 panic 带走)
+            let start = (bp_offset as usize).min(bitpacked.len());
+            let avail = bitpacked.len() - start;
+            let take = (count as usize).min(avail);
+            out.extend_from_slice(&bitpacked[start..start + take]);
             // 位打包流不够时用最后一个值补齐, 避免长度错位
-            if take < count {
+            if (take as u64) < count {
                 let fill = bitpacked.last().copied().unwrap_or(base);
-                out.extend(std::iter::repeat(fill).take((count - take) as usize));
+                out.extend(std::iter::repeat(fill).take(count as usize - take));
             }
             bp_offset += count;
         } else {
@@ -602,5 +605,30 @@ impl<'a> Cur<'a> {
 
     fn i64(&mut self) -> Result<i64> {
         Ok(self.u64()? as i64)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bitpacked_pointer_past_the_end_does_not_panic() {
+        // 位打包流是空的, 却有两条指向它的记录: 第二条的起点(5)已经越过流尾(0).
+        // 以前这里 `bitpacked[start..]` 会 panic, 整条导出线程就此消失.
+        // 哨兵条目的 data_value 是"哨兵值 - 当时的偏移", 所以第二条写 0xFFFFFFFA.
+        let seg = IdfSegment {
+            entries: vec![(0xFFFF_FFFF, 5), (0xFFFF_FFFA, 5)],
+            words: Vec::new(),
+        };
+        let meta = SegmentMeta {
+            records: 10,
+            bit_width: 0,
+            min_data_id: 5,
+            ..Default::default()
+        };
+
+        let ids = decode_segment_ids(&seg, &meta);
+        assert_eq!(ids.len(), 10, "补齐后长度要等于声明的行数");
+        assert!(ids.iter().all(|&v| v == 5), "缺数据时用基准值补齐");
     }
 }

@@ -75,13 +75,14 @@ impl<W: Write> CsvSink<W> {
     }
 
     pub fn write_row(&mut self, cells: &[Option<&str>]) -> io::Result<()> {
-        assert_eq!(
-            cells.len(),
-            self.ncols,
-            "列数不匹配: 表头 {} 列, 数据 {} 列",
-            self.ncols,
-            cells.len()
-        );
+        // 列数不一致是数据侧的问题, 报错让人看得见; 以前这里断言, panic 会把整条
+        // 导出线程带走, 界面上只会看到"一直在导出"却永远不结束
+        if cells.len() != self.ncols {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("列数不匹配: 表头 {} 列, 数据 {} 列", self.ncols, cells.len()),
+            ));
+        }
 
         self.row.clear();
         for (i, cell) in cells.iter().enumerate() {
@@ -340,6 +341,21 @@ mod tests {
             csv_reader(out.as_bytes())[1],
             vec!["a_b".to_string(), "__".to_string(), "x__y".to_string()]
         );
+    }
+
+    #[test]
+    fn column_count_mismatch_is_an_error_not_a_panic() {
+        // 曾经的 assert_eq! 会 panic, 在 GUI 里表现为"一直导出中"; 现在必须是错误
+        let mut buf = Vec::new();
+        {
+            let mut sink = CsvSink::new(&mut buf, CsvOptions::default());
+            sink.write_header(&["a", "b"]).expect("表头");
+            let err = sink
+                .write_row(&[Some("只有一列")])
+                .expect_err("列数不对必须报错");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("列数不匹配"));
+        }
     }
 
     // 极简 CSV 解析, 只为验证"一行还是一条数据"
