@@ -12,6 +12,7 @@
 
 mod app;
 mod palette;
+mod paths;
 mod window_fix;
 mod window_icon;
 mod worker;

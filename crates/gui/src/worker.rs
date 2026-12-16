@@ -8,12 +8,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pbix2csv_core::abf::Abf;
-use pbix2csv_core::csv::CsvOptions;
+use pbix2csv_core::csv::{CsvOptions, Sanitize};
 use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
 use pbix2csv_core::metadata::Model;
+use pbix2csv_core::verify::verify_csv_file;
 use pbix2csv_core::xpress9::{load_abf, AbfData};
 
 /// 解压缓冲上限, 超过就走临时文件 + mmap
@@ -40,6 +41,8 @@ pub struct ExportSummary {
     pub elapsed: Duration,
     pub out: PathBuf,
     pub cancelled: bool,
+    /// 导出后重读 CSV 校验通过(行数/列数/sha256)
+    pub verified: bool,
 }
 
 pub enum Command {
@@ -51,6 +54,8 @@ pub enum Command {
         cancel: Arc<AtomicBool>,
         /// 最多导多少行; None 表示不限
         limit: Option<u64>,
+        /// 导出后是否重读 CSV 校验并写 manifest
+        verify: bool,
         csv: CsvOptions,
     },
 }
@@ -71,6 +76,11 @@ pub enum Event {
         segments: usize,
     },
     Exported(ExportSummary),
+    /// 校验阶段已读字节 / 总字节
+    Verifying {
+        bytes: u64,
+        total: u64,
+    },
     Failed { stage: &'static str, message: String },
 }
 
@@ -81,6 +91,7 @@ pub struct Worker {
 }
 
 struct Loaded {
+    path: PathBuf,
     data: AbfData,
     model: Model,
 }
@@ -190,6 +201,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             out,
             cancel,
             limit,
+            verify,
             csv,
         } => {
             let Some(state) = loaded.as_ref() else {
@@ -200,7 +212,9 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
                 return;
             };
 
-            match export(state, &table, columns, &out, cancel, limit, csv, events) {
+            match export(
+                state, &table, columns, &out, cancel, limit, verify, csv, events,
+            ) {
                 Ok(summary) => {
                     let _ = events.send(Event::Exported(summary));
                 }
@@ -228,7 +242,11 @@ fn open(path: &PathBuf) -> Result<Loaded, String> {
     let bytes = abf.read(data.as_slice(), entry).map_err(|e| e.to_string())?;
     let model = Model::open(bytes).map_err(|e| e.to_string())?;
 
-    Ok(Loaded { data, model })
+    Ok(Loaded {
+        path: path.clone(),
+        data,
+        model,
+    })
 }
 
 fn export(
@@ -238,6 +256,7 @@ fn export(
     out: &PathBuf,
     cancel: Arc<AtomicBool>,
     limit: Option<u64>,
+    verify: bool,
     csv: CsvOptions,
     events: &Sender<Event>,
 ) -> Result<ExportSummary, String> {
@@ -285,6 +304,8 @@ fn export(
         let _ = events.send(event);
     };
 
+    let manifest_columns = columns.clone();
+    let csv_for_manifest = csv.clone();
     let options = ExportOptions {
         columns: Some(columns),
         limit,
@@ -303,6 +324,95 @@ fn export(
     )
     .map_err(|e| e.to_string())?;
 
+    let mut verified = false;
+
+    if !stats.cancelled && verify {
+        let export_elapsed = started.elapsed();
+        // 不限行数时, 导出统计的行数还应与 metadata 里的表行数一致
+        if limit.is_none() && stats.rows != target.rows {
+            let _ = std::fs::remove_file(out);
+            return Err(format!(
+                "校验失败: 导出 {} 行, 模型记录 {} 行, 已删除输出文件",
+                stats.rows, target.rows
+            ));
+        }
+
+        // 重新按 RFC 4180 解析一遍 CSV, 核对每行列数与总行数, 同时算 sha256;
+        // 进度最多 120ms 报一次, 别把事件通道塞满
+        let mut last_emit = Instant::now() - Duration::from_millis(500);
+        let report = match verify_csv_file(
+            out,
+            csv_for_manifest.delimiter,
+            manifest_columns.len(),
+            stats.rows,
+            |read, total| {
+                if read >= total || last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_emit = Instant::now();
+                    let _ = events.send(Event::Verifying {
+                        bytes: read,
+                        total,
+                    });
+                }
+            },
+        ) {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = std::fs::remove_file(out);
+                return Err(format!("{err}，已删除输出文件"));
+            }
+        };
+
+        let dir = crate::paths::ensure_data_dir()
+            .map_err(|err| format!("校验通过, 但建 data 目录失败: {err}"))?;
+        let stem = out
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "export".to_string());
+        let manifest_path = dir.join(format!("{stem}.manifest.json"));
+        let exported_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let document = serde_json::json!({
+            "tool": "pbix2csv",
+            "version": env!("CARGO_PKG_VERSION"),
+            "exported_at": exported_at,
+            "verified": true,
+            "source_pbix": state.path.display().to_string(),
+            "table": table,
+            "csv": out.display().to_string(),
+            "columns": manifest_columns,
+            "column_count": manifest_columns.len(),
+            "rows": stats.rows,
+            "table_rows": target.rows,
+            "limit": limit,
+            "bytes": report.bytes,
+            "sha256": report.sha256,
+            "elapsed_ms": export_elapsed.as_millis() as u64,
+            "csv_options": {
+                "delimiter": (csv_for_manifest.delimiter as char).to_string(),
+                "quote_all": csv_for_manifest.quote_all,
+                "quote_to": csv_for_manifest.quote_to.map(|ch| ch.to_string()),
+                "crlf": csv_for_manifest.crlf,
+                "sanitize": match csv_for_manifest.sanitize {
+                    Sanitize::None => "none",
+                    Sanitize::Space => "space",
+                },
+                "null_text": csv_for_manifest.null_text,
+            },
+            "verify": {
+                "rows": report.rows,
+                "columns": report.columns,
+                "sha256": report.sha256,
+            }
+        });
+        let text = serde_json::to_string_pretty(&document)
+            .map_err(|err| format!("校验通过, 但序列化校验文件失败: {err}"))?;
+        std::fs::write(&manifest_path, text)
+            .map_err(|err| format!("校验通过, 但写校验文件失败: {err}"))?;
+        verified = true;
+    }
+
     let bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
 
     Ok(ExportSummary {
@@ -311,5 +421,6 @@ fn export(
         elapsed: started.elapsed(),
         out: out.clone(),
         cancelled: stats.cancelled,
+        verified,
     })
 }

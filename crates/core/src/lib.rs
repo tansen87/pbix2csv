@@ -12,6 +12,8 @@ pub mod export;
 pub mod format;
 pub mod metadata;
 pub mod probe;
+pub mod sha256;
+pub mod verify;
 pub mod xpress9;
 
 pub use error::{Error, Result};

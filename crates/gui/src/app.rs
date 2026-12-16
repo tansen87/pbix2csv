@@ -81,6 +81,9 @@ struct Settings {
     /// 每张表最多导多少行(纯数字文本); 留空表示不限
     #[serde(default)]
     row_limit: String,
+    /// 导出后重读 CSV 校验并写 manifest
+    #[serde(default = "default_true")]
+    verify_after_export: bool,
     #[serde(default)]
     null_text: String,
     /// 上次用的主题: true 暗色 / false 亮色
@@ -141,6 +144,7 @@ impl Default for Settings {
             delimiter: default_delimiter(),
             sanitize_space: true,
             row_limit: String::new(),
+            verify_after_export: true,
             null_text: String::new(),
             dark: false,
             prefix: default_prefix(),
@@ -229,19 +233,36 @@ impl Settings {
         }
     }
 
-    fn path() -> Option<PathBuf> {
+    /// 旧版本把设置存在这里; 新位置没有设置时搬一次过去.
+    fn legacy_path() -> Option<PathBuf> {
         std::env::var_os("APPDATA")
             .map(|dir| PathBuf::from(dir).join("pbix2csv").join("settings.json"))
+    }
+
+    /// 设置文件放在软件同目录的 data 文件夹里.
+    fn path() -> Option<PathBuf> {
+        Some(crate::paths::data_dir().join("settings.json"))
     }
 
     fn load() -> Self {
         let Some(path) = Self::path() else {
             return Self::default();
         };
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(settings) = serde_json::from_str::<Self>(&text) {
+                return settings;
+            }
+        }
+        // 新位置读不到就试一次旧位置(APPDATA), 成功的话顺手落到新位置
+        if let Some(old) = Self::legacy_path() {
+            if let Ok(text) = std::fs::read_to_string(old) {
+                if let Ok(settings) = serde_json::from_str::<Self>(&text) {
+                    settings.save();
+                    return settings;
+                }
+            }
+        }
+        Self::default()
     }
 
     fn save(&self) {
@@ -669,6 +690,8 @@ pub struct PbixApp {
     batch_bytes: u64,
     /// 本批已经写完几张
     batch_tables: usize,
+    /// 本批已写完的表是否都通过了导出后校验
+    batch_verified: bool,
     /// 底部提示条是否显示; 只有用户点 × 才关
     toast_open: bool,
     stage: Stage,
@@ -678,6 +701,8 @@ pub struct PbixApp {
     segments: usize,
     /// 建流阶段: 正在准备第几列(共几列)、列名; None 表示已经在写行了
     preparing: Option<(usize, usize, String)>,
+    /// 校验 CSV 阶段的进度(已读字节, 总字节); None 表示还没进入校验
+    verify_progress: Option<(u64, u64)>,
     error: Option<String>,
     /// 一次性提示(例如"已取消"), 下次操作时清掉
     notice: Option<String>,
@@ -818,6 +843,7 @@ impl PbixApp {
             current_table: None,
             batch_bytes: 0,
             batch_tables: 0,
+            batch_verified: false,
             toast_open: false,
             stage: Stage::Empty,
             rows_done: 0,
@@ -825,6 +851,7 @@ impl PbixApp {
             segment: 0,
             segments: 0,
             preparing: None,
+            verify_progress: None,
             error: None,
             notice: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1116,6 +1143,15 @@ impl PbixApp {
         cx.notify();
     }
 
+    fn set_verify_after_export(&mut self, value: bool, cx: &mut Context<Self>) {
+        if self.settings.verify_after_export == value {
+            return;
+        }
+        self.settings.verify_after_export = value;
+        self.settings.save();
+        cx.notify();
+    }
+
     fn set_auto_check_update(&mut self, value: bool, cx: &mut Context<Self>) {
         self.settings.auto_check_update = value;
         self.settings.save();
@@ -1143,6 +1179,7 @@ impl PbixApp {
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
         self.settings.row_limit = String::new();
+        self.settings.verify_after_export = true;
         self.settings.null_text = String::new();
         self.settings.prefix = default_prefix();
         self.settings.save();
@@ -1174,6 +1211,8 @@ impl PbixApp {
     }
 
     fn open_settings_file(&mut self) {
+        // 文件可能还没落盘(第一次运行), 先写一份再让资源管理器定位到它
+        self.settings.save();
         if let Some(path) = Settings::path() {
             let _ = std::process::Command::new("explorer").arg("/select,").arg(path).spawn();
         }
@@ -1468,6 +1507,7 @@ impl PbixApp {
         self.error = None;
         self.notice = None;
         self.batch_bytes = 0;
+        self.batch_verified = true;
         self.queue = picked;
         self.queue_pos = 0;
         self.rows_done = 0;
@@ -1475,6 +1515,7 @@ impl PbixApp {
         self.segment = 0;
         self.segments = 0;
         self.preparing = None;
+        self.verify_progress = None;
         self.stage = Stage::Exporting;
         // 提示条随导出出现, 之后要不要关由用户决定
         self.toast_open = true;
@@ -1546,6 +1587,7 @@ impl PbixApp {
         };
         self.segment = 0;
         self.segments = 0;
+        self.verify_progress = None;
         // 一开局就是建流阶段: 先给个"准备列 1/N", 别让界面停在 0 / 总数 行上
         let columns_count = columns.len();
         self.preparing = Some((1, columns_count, String::new()));
@@ -1557,6 +1599,7 @@ impl PbixApp {
             out,
             cancel: self.cancel.clone(),
             limit: self.export_limit,
+            verify: self.settings.verify_after_export,
             csv,
         });
         cx.notify();
@@ -1573,10 +1616,13 @@ impl PbixApp {
             .export_limit
             .map(|n| format!(", 每张最多 {n} 行"))
             .unwrap_or_default();
+        let verify_note = if self.batch_verified { ", 已校验" } else { "" };
         if done_count > 1 {
-            self.notice = Some(format!("已导出 {done_count} 张表{limit_note}, 都在 pbix 同目录"));
+            self.notice = Some(format!(
+                "已导出 {done_count} 张表{limit_note}{verify_note}, 校验文件在 data 目录"
+            ));
         } else if self.export_limit.is_some() {
-            self.notice = Some(format!("已导出 1 张表{limit_note}"));
+            self.notice = Some(format!("已导出 1 张表{limit_note}{verify_note}"));
         }
         // 一批导完就去开目录, 省一次手动找文件
         if self.settings.auto_open_folder {
@@ -1678,11 +1724,17 @@ impl PbixApp {
                     }
                     self.segment = segment;
                     self.segments = segments;
+                    self.verify_progress = None;
                     // 开始写行了, 建流那一段的提示就该让位给行数
                     self.preparing = None;
                 }
+                Event::Verifying { bytes, total } => {
+                    self.preparing = None;
+                    self.verify_progress = Some((bytes, total));
+                }
                 Event::Exported(summary) => {
                     let done_ix = self.current_table;
+                    self.verify_progress = None;
 
                     if summary.cancelled {
                         // 半截文件没有任何价值, 直接删掉, 免得被当成结果
@@ -1699,6 +1751,7 @@ impl PbixApp {
                     } else {
                         self.batch_bytes += summary.bytes;
                         self.batch_tables += 1;
+                        self.batch_verified &= summary.verified;
                         self.rows_done = summary.rows;
                         if let Some(ix) = done_ix {
                             if let Some(slot) = self.exported.get_mut(ix) {
@@ -1717,6 +1770,7 @@ impl PbixApp {
                     }
                 }
                 Event::Failed { stage, message } => {
+                    self.verify_progress = None;
                     let left = self.queue.len().saturating_sub(self.queue_pos + 1);
                     let suffix = if left > 0 {
                         format!("(还有 {left} 张表没导出)")
@@ -1747,6 +1801,11 @@ impl PbixApp {
     }
 
     fn percent(&self) -> f32 {
+        if let Some((read, total)) = self.verify_progress {
+            if total > 0 {
+                return (read as f64 / total as f64 * 100.).min(100.) as f32;
+            }
+        }
         if self.rows_total == 0 {
             return 0.;
         }
@@ -1764,6 +1823,12 @@ impl PbixApp {
 
             if self.cancel_requested {
                 format!("正在取消 {name}")
+            } else if self.verify_progress.is_some() {
+                format!(
+                    "正在校验 CSV · {name} · {}/{}",
+                    self.queue_pos + 1,
+                    self.queue.len()
+                )
             } else {
                 format!("正在导出 {name} · {}/{}", self.queue_pos + 1, self.queue.len())
             }
@@ -1773,9 +1838,14 @@ impl PbixApp {
             notice.clone()
         } else if self.stage == Stage::Done {
             format!(
-                "已导出 {} 张表 · {}",
+                "已导出 {} 张表 · {}{}",
                 self.batch_tables,
-                bytes(self.batch_bytes)
+                bytes(self.batch_bytes),
+                if self.batch_verified {
+                    " · 校验通过"
+                } else {
+                    ""
+                }
             )
         } else {
             String::new()
@@ -1786,6 +1856,20 @@ impl PbixApp {
     fn toast_detail(&self) -> String {
         if self.stage != Stage::Exporting {
             return String::new();
+        }
+
+        if let Some((read, total)) = self.verify_progress {
+            let pct = if total > 0 {
+                (read as f64 / total as f64 * 100.).min(100.)
+            } else {
+                0.
+            };
+            return format!(
+                "校验 CSV · {} / {} · {:.0}%",
+                bytes(read),
+                bytes(total),
+                pct
+            );
         }
 
         if let Some((column, columns, col_name)) = &self.preparing {
@@ -2290,6 +2374,17 @@ impl PbixApp {
                             .child(Input::new(&self.limit_input).small())
                             .into_any_element(),
                         "每张表导前 N 行",
+                    ))
+                    .child(row(
+                        "导出后校验",
+                        Switch::new("set-verify-after")
+                            .checked(self.settings.verify_after_export)
+                            .accessibility_label("导出后校验 CSV")
+                            .on_click(cx.listener(|view, value: &bool, _, cx| {
+                                view.set_verify_after_export(*value, cx);
+                            }))
+                            .into_any_element(),
+                        "重读 CSV 核对行列并写校验文件",
                     ))
                     .child(row(
                         "文件名前缀",
@@ -3381,6 +3476,7 @@ impl PbixApp {
             let included = self.included.get(ix).copied().unwrap_or(false);
             let mark = self.exported.get(ix).cloned().flatten();
             let writing = self.stage == Stage::Exporting && self.current_table == Some(ix);
+            let verifying = writing && self.verify_progress.is_some();
 
             let mut text = div()
                 .flex()
@@ -3411,7 +3507,7 @@ impl PbixApp {
                         .gap_1()
                         .text_xs()
                         .text_color(cx.theme().foreground)
-                        .child("正在导出"),
+                        .child(if verifying { "正在校验" } else { "正在导出" }),
                 );
             } else if let Some(summary) = &mark {
                 text = text.child(
