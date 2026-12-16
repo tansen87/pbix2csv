@@ -8,7 +8,7 @@
 //! 最小化/最大化/关闭在 Windows 上由系统的命中测试负责, `on_click` 只是其他平台的兜底.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -254,7 +254,12 @@ enum UpdatePhase {
         installer: Option<String>,
         sha256: Option<String>,
     },
-    Downloading,
+    Downloading {
+        /// 已下载字节数
+        downloaded: u64,
+        /// 安装包总字节数; 拿不到 Content-Length 时为 None
+        total: Option<u64>,
+    },
     Installing,
     /// 这个源上还没有任何 release
     NoRelease,
@@ -448,10 +453,49 @@ fn updates_dir() -> PathBuf {
         .join("updates")
 }
 
+/// 下载进度: 后台线程写, 界面线程读.
+#[derive(Default)]
+struct DownloadTrack {
+    downloaded: AtomicU64,
+    /// 0 表示总大小还没拿到
+    total: AtomicU64,
+}
+
+/// 字节数转成界面上的 `12.3 MB`.
+fn format_mb(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// 用 HEAD 请求问安装包有多大; 拿不到就返回 None, 界面只显示已下载多少.
+fn remote_file_size(url: &str) -> Option<u64> {
+    let out = hidden_command("curl")
+        .args(["-sSLI", "--fail", "-m", "30", "-A", "pbix2csv", url])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            if key.trim().eq_ignore_ascii_case("content-length") {
+                value.trim().parse::<u64>().ok()
+            } else {
+                None
+            }
+        })
+        .last()
+}
+
 /// 下载安装包并核对 sha256; 任何一步不对都不装.
 ///
 /// 不引 `sha2`, 用系统自带的 `certutil -hashfile` 算, 少一个依赖.
-fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, String> {
+fn download_and_verify(
+    installer_url: &str,
+    sha_url: &str,
+    track: Arc<DownloadTrack>,
+) -> Result<PathBuf, String> {
     let dir = updates_dir();
     std::fs::create_dir_all(&dir).map_err(|err| format!("建目录失败: {err}"))?;
 
@@ -476,7 +520,12 @@ fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, St
         return Err("校验文件内容不是 sha256".to_string());
     }
 
-    let status = hidden_command("curl")
+    if let Some(size) = remote_file_size(installer_url) {
+        track.total.store(size, Ordering::Relaxed);
+    }
+
+    // 用 spawn 而不是 status, 下载期间轮询输出文件大小, 界面才能显示进度
+    let mut child = hidden_command("curl")
         .args([
             "-sSL",
             "--fail",
@@ -488,8 +537,25 @@ fn download_and_verify(installer_url: &str, sha_url: &str) -> Result<PathBuf, St
             &path.to_string_lossy(),
             installer_url,
         ])
-        .status()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
         .map_err(|err| format!("下载失败: {err}"))?;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    track.downloaded.store(meta.len(), Ordering::Relaxed);
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            Err(err) => return Err(format!("等待下载进程失败: {err}")),
+        }
+    };
+    if let Ok(meta) = std::fs::metadata(&path) {
+        track.downloaded.store(meta.len(), Ordering::Relaxed);
+    }
     if !status.success() {
         return Err("下载中断或地址失效".to_string());
     }
@@ -1131,31 +1197,70 @@ impl PbixApp {
     /// 安装器是 per-user 的(不要 UAC), 静默时它自己在 `.onInit` 里把旧进程 taskkill,
     /// 所以这里只需要发起、然后立刻退出, 别跟它抢文件锁.
     fn start_install(&mut self, installer: String, sha256: String, cx: &mut Context<Self>) {
-        self.update = UpdatePhase::Downloading;
+        self.update = UpdatePhase::Downloading {
+            downloaded: 0,
+            total: None,
+        };
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_spawn(async move { download_and_verify(&installer, &sha256) })
-                .await;
+        let track = Arc::new(DownloadTrack::default());
+        let track_bg = Arc::clone(&track);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = download_and_verify(&installer, &sha256, track_bg);
+            let _ = tx.send(outcome);
+        });
 
-            match outcome {
-                Ok(path) => {
-                    let _ = this.update(cx, |app, cx| {
-                        app.update = UpdatePhase::Installing;
-                        cx.notify();
-                    });
-                    // 安装器接手, 应用退出; 装完由用户在开始菜单里重新打开
-                    let _ = std::process::Command::new(&path).arg("/S").spawn();
-                    let _ = this.update(cx, |_, cx| cx.quit());
-                }
-                Err(message) => {
-                    let _ = this.update(cx, |app, cx| {
-                        app.update = UpdatePhase::Failed {
-                            message: format!("下载失败: {message}"),
-                        };
-                        cx.notify();
-                    });
+        cx.spawn(async move |this, cx| {
+            loop {
+                // 150ms 一次的轮询: 既搬下载进度, 也等后台线程的最终结果
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+
+                let downloaded = track.downloaded.load(Ordering::Relaxed);
+                let total = track.total.load(Ordering::Relaxed);
+
+                match rx.try_recv() {
+                    Ok(Ok(path)) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.update = UpdatePhase::Installing;
+                            cx.notify();
+                        });
+                        // 安装器接手, 应用退出; 装完由用户在开始菜单里重新打开
+                        let _ = std::process::Command::new(&path).arg("/S").spawn();
+                        let _ = this.update(cx, |_, cx| cx.quit());
+                        break;
+                    }
+                    Ok(Err(message)) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.update = UpdatePhase::Failed {
+                                message: format!("下载失败: {message}"),
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.update = UpdatePhase::Failed {
+                                message: "下载失败: 后台线程异常退出".to_string(),
+                            };
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        let _ = this.update(cx, |app, cx| {
+                            if matches!(app.update, UpdatePhase::Downloading { .. }) {
+                                app.update = UpdatePhase::Downloading {
+                                    downloaded,
+                                    total: (total > 0).then_some(total),
+                                };
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
             }
         })
@@ -2356,10 +2461,10 @@ impl PbixApp {
             .into_any_element()
     }
 
-    /// 左卡片标题行的"检查更新": 点一下开卡片, 同时去查一次 GitHub 的 latest release.
+/// 左卡片标题行的"检查更新": 点一下开卡片, 同时去查一次最新 release.
     ///
-    /// 阶段全在卡片里说清楚(检查中 / 已是最新 / 有新版本 / 没发过版本 / 失败),
-    /// 和 Peek 的更新卡片一个路子: 一个入口, 状态机在弹层里走完, 不用另开窗口.
+    /// 卡片按方案 B(发布单)排版: 顶行是状态 + 当前版本 + 更新源, 版本号和主按钮
+    /// 并排放在标题层, 更新内容按条列出; 底栏放检查记录, 次要操作降为文字链.
     fn render_update_trigger(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let weak = cx.entity().downgrade();
@@ -2393,6 +2498,7 @@ impl PbixApp {
                 let surface = cx.theme().popover;
                 let foreground = cx.theme().foreground;
                 let danger = cx.theme().danger;
+                let primary = cx.theme().primary;
 
                 let (phase, checked_at, source) = weak
                     .upgrade()
@@ -2404,62 +2510,106 @@ impl PbixApp {
                             UpdateSource::from_setting(&app.settings.update_source),
                         )
                     })
-                    .unwrap_or((
-                        UpdatePhase::Idle,
-                        None,
-                        UpdateSource::Github,
-                    ));
+                    .unwrap_or((UpdatePhase::Idle, None, UpdateSource::Github));
 
-                let retry = |label: &'static str, weak: WeakEntity<PbixApp>| {
-                    // 外面再包一层行, 否则按钮会跟着这列拉满卡片宽
-                    div().flex().child(
-                        Button::new("update-retry")
-                            .outline()
-                            .small()
-                            .label(label)
-                            .on_click(move |_, _, cx| {
-                                if let Some(app) = weak.upgrade() {
-                                    let _ = app.update(cx, |app, cx| app.start_update_check(cx));
-                                }
-                            }),
-                    )
-                };
-
-                // 一行"说明 + 可选的下一步", 阶段之间只换这几样东西
                 let checking = matches!(phase, UpdatePhase::Checking);
-                let body: AnyElement = match phase {
-                    // 没查过就是没查过, 别显示成"正在检查…"
-                    UpdatePhase::Idle => div()
-                        .text_sm()
-                        .text_color(muted)
-                        .child("还没检查过")
-                        .into_any_element(),
-                    UpdatePhase::Checking => div()
+                let busy = matches!(
+                    phase,
+                    UpdatePhase::Checking
+                        | UpdatePhase::Downloading { .. }
+                        | UpdatePhase::Installing
+                );
+
+                // 顶行: 状态(可带一个墨青小圆点) + 当前版本; 右侧是查询的源
+                let status = match &phase {
+                    UpdatePhase::Available { .. } => div()
                         .flex()
-                        .flex_col()
-                        .gap_2()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(primary))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Progress::new("update-progress").loading(true))
-                                .child(div().text_sm().child("正在检查…")),
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(primary)
+                                .child("有新版本"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(muted)
+                                .child(format!("· 当前 v{current}")),
                         )
                         .into_any_element(),
                     UpdatePhase::Latest { version } => div()
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(IconName::Check)
-                                .xsmall()
-                                .text_color(muted),
-                        )
+                        .gap(px(7.))
+                        .child(div().text_xs().text_color(foreground).child("已是最新"))
                         .child(
                             div()
-                                .text_sm()
-                                .child(format!("已是最新 · {version}")),
+                                .text_xs()
+                                .font_family("Consolas")
+                                .text_color(muted)
+                                .child(format!("· 当前 {version}")),
+                        )
+                        .into_any_element(),
+                    UpdatePhase::Checking => div()
+                        .text_xs()
+                        .text_color(foreground)
+                        .child("正在检查…")
+                        .into_any_element(),
+                    UpdatePhase::Downloading { .. } => div()
+                        .text_xs()
+                        .text_color(foreground)
+                        .child("正在下载安装包…")
+                        .into_any_element(),
+                    UpdatePhase::Installing => div()
+                        .text_xs()
+                        .text_color(foreground)
+                        .child("正在安装，应用随后退出")
+                        .into_any_element(),
+                    UpdatePhase::NoRelease => div()
+                        .text_xs()
+                        .text_color(foreground)
+                        .child("还没有发布版本")
+                        .into_any_element(),
+                    UpdatePhase::Failed { .. } => div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(danger)
+                        .child("检查失败")
+                        .into_any_element(),
+                    UpdatePhase::Idle => div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("还没检查过")
+                        .into_any_element(),
+                };
+
+                // 正文: 版本号 + 主按钮占标题层, 下面是按条列出的更新内容
+                let body: AnyElement = match &phase {
+                    UpdatePhase::Idle => div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("点开这张卡片就会查询最新版本")
+                        .into_any_element(),
+                    UpdatePhase::Checking => div()
+                        .flex()
+                        .flex_col()
+                        .child(Progress::new("update-progress").loading(true))
+                        .into_any_element(),
+                    UpdatePhase::Latest { version } => div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xl()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family("Consolas")
+                                .child(version.clone()),
                         )
                         .into_any_element(),
                     UpdatePhase::Available {
@@ -2470,146 +2620,234 @@ impl PbixApp {
                         sha256,
                     } => {
                         // 安装包和校验文件都齐了才给"下载并安装", 缺一个就只留下载页
-                        let install_button = match (installer, sha256) {
-                            (Some(installer), Some(sha)) => {
-                                let weak_install = weak.clone();
-                                Some(
-                                    Button::new("update-install")
-                                        .primary()
-                                        .small()
-                                        .label("下载并安装")
-                                        .on_click(move |_, _, cx| {
-                                            if let Some(app) = weak_install.upgrade() {
-                                                let installer = installer.clone();
-                                                let sha = sha.clone();
-                                                let _ = app.update(cx, |app, cx| {
-                                                    app.start_install(installer, sha, cx)
-                                                });
-                                            }
-                                        }),
-                                )
-                            }
-                            _ => None,
+                        let auto = installer.is_some() && sha256.is_some();
+                        let cta: AnyElement = if auto {
+                            let installer = installer.clone().unwrap();
+                            let sha = sha256.clone().unwrap();
+                            let weak_install = weak.clone();
+                            Button::new("update-install")
+                                .primary()
+                                .small()
+                                .label("下载并安装")
+                                .icon(Icon::new(IconName::ArrowDown))
+                                .on_click(move |_, _, cx| {
+                                    if let Some(app) = weak_install.upgrade() {
+                                        let installer = installer.clone();
+                                        let sha = sha.clone();
+                                        let _ = app.update(cx, |app, cx| {
+                                            app.start_install(installer, sha, cx)
+                                        });
+                                    }
+                                })
+                                .into_any_element()
+                        } else {
+                            let url = url.clone();
+                            Button::new("update-open-page")
+                                .primary()
+                                .small()
+                                .label("打开下载页")
+                                .on_click(move |_, _, cx| cx.open_url(&url))
+                                .into_any_element()
                         };
-                        let auto = install_button.is_some();
+
+                        let note_rows = notes
+                            .lines()
+                            .map(str::trim)
+                            .filter(|line| !line.is_empty())
+                            .map(|line| {
+                                if line == "…" {
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .pl(px(12.))
+                                        .child(line.to_string())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(9.))
+                                        .child(
+                                            div()
+                                                .w(px(3.))
+                                                .h(px(3.))
+                                                .mt(px(6.))
+                                                .rounded_full()
+                                                .bg(muted)
+                                                .flex_none(),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(line.to_string()),
+                                        )
+                                        .into_any_element()
+                                }
+                            })
+                            .collect::<Vec<_>>();
 
                         div()
                             .flex()
                             .flex_col()
-                            .gap_2()
-                            .child(div().text_sm().child(format!("有新版本 {version}")))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("当前是 v{current}")),
-                            )
-                            .children(if notes.is_empty() {
-                                None
-                            } else {
-                                Some(div().text_xs().text_color(muted).child(notes))
-                            })
+                            .gap(px(11.))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_2()
-                                    .children(install_button)
+                                    .justify_between()
+                                    .gap(px(10.))
                                     .child(
-                                        Button::new("update-open-page")
-                                            .outline()
-                                            .small()
-                                            .label(if auto { "下载页" } else { "打开下载页" })
-                                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                                    ),
+                                        div()
+                                            .text_2xl()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .font_family("Consolas")
+                                            .child(version.clone()),
+                                    )
+                                    .child(cta),
                             )
-                            .child(
-                                div().text_xs().text_color(muted).child(if auto {
-                                    "下载后校验 sha256, 装完自动重启到新版本"
-                                } else {
-                                    "这个 release 没有安装包附件, 只能手动下载"
-                                }),
-                            )
+                            .children(if note_rows.is_empty() {
+                                None
+                            } else {
+                                Some(div().flex().flex_col().gap(px(6.)).children(note_rows))
+                            })
+                            .children(if !auto {
+                                Some(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child("这个 release 没有安装包附件，只能手动下载"),
+                                )
+                            } else {
+                                None
+                            })
                             .into_any_element()
                     }
-                    UpdatePhase::Downloading => div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Progress::new("update-download").loading(true))
-                        .child(div().text_sm().child("正在下载安装包…"))
-                        .into_any_element(),
+                    UpdatePhase::Downloading { downloaded, total } => {
+                        let downloaded = *downloaded;
+                        let total = *total;
+                        let size_text = match total {
+                            Some(t) => format!("{} / {}", format_mb(downloaded), format_mb(t)),
+                            None => format!("{} / 总大小未知", format_mb(downloaded)),
+                        };
+                        let row = div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(muted).child(size_text));
+                        match total {
+                            Some(t) if t > 0 => {
+                                let pct = (downloaded as f32 / t as f32 * 100.).clamp(0., 100.);
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(Progress::new("update-download").value(pct))
+                                    .child(
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(format!("{pct:.0}%")),
+                                        ),
+                                    )
+                                    .into_any_element()
+                            }
+                            _ => div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(Progress::new("update-download").loading(true))
+                                .child(row)
+                                .into_any_element(),
+                        }
+                    }
                     UpdatePhase::Installing => div()
                         .flex()
-                        .items_center()
-                        .gap_2()
+                        .flex_col()
                         .child(Progress::new("update-install-progress").loading(true))
-                        .child(div().text_sm().child("正在安装, 应用随后退出"))
                         .into_any_element(),
                     UpdatePhase::NoRelease => div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(div().text_sm().child("还没有发布版本"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("这个源上暂时没有 release, 先按源码自己编"),
-                        )
+                        .text_xs()
+                        .text_color(muted)
+                        .child("这个源上暂时没有 release，先按源码自己编")
                         .into_any_element(),
                     UpdatePhase::Failed { message } => div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(IconName::Info).xsmall().text_color(danger))
-                                .child(div().text_sm().text_color(foreground).child("检查失败")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(format!("{message} · 需要能连上 GitHub")),
-                        )
+                        .text_xs()
+                        .text_color(muted)
+                        .child(format!("{message} · 需要能连上 {}", source.label()))
                         .into_any_element(),
                 };
 
                 let ago = checked_at.map(|at| format!("上次检查 {}", format_ago(at.elapsed())));
 
-                // 底栏: 左边一句"上次检查"(没查过就不写, 别和正文重复), 右边"重新检查"
+                // 底栏: 左边检查记录(检查中换成正在查哪个源), 右边两个文字链
+                let footer_left = if checking {
+                    format!("正在查询 {} 的最新版本", source.label())
+                } else if busy {
+                    String::new()
+                } else {
+                    ago.unwrap_or_default()
+                };
+
+                let mut links = div().flex().items_center().gap(px(8.));
+                if let UpdatePhase::Available {
+                    url,
+                    installer,
+                    sha256,
+                    ..
+                } = &phase
+                {
+                    if installer.is_some() && sha256.is_some() {
+                        let url = url.clone();
+                        links = links.child(
+                            Button::new("update-open-page-link")
+                                .ghost()
+                                .small()
+                                .label("下载页")
+                                .icon(Icon::new(IconName::ExternalLink))
+                                .text_color(primary)
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        );
+                    }
+                }
+                if !busy {
+                    let weak_retry = weak.clone();
+                    links = links.child(
+                        Button::new("update-retry")
+                            .ghost()
+                            .small()
+                            .label("重新检查")
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .text_color(muted)
+                            .on_click(move |_, _, cx| {
+                                if let Some(app) = weak_retry.upgrade() {
+                                    let _ = app.update(cx, |app, cx| app.start_update_check(cx));
+                                }
+                            }),
+                    );
+                }
+
                 let footer = div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .pt_2()
+                    .gap(px(8.))
+                    .pt(px(10.))
+                    .mt(px(12.))
                     .border_t_1()
                     .border_color(border)
-                    .child(match ago {
-                        Some(text) => div()
+                    .child(
+                        div()
                             .text_xs()
                             .text_color(muted)
-                            .child(text)
-                            .into_any_element(),
-                        None => div().into_any_element(),
-                    })
-                    .child(if checking {
-                        div().into_any_element()
-                    } else {
-                        div()
-                            .flex_shrink_0()
-                            .child(retry("重新检查", weak.clone()))
-                            .into_any_element()
-                    });
+                            .child(footer_left),
+                    )
+                    .child(links);
 
-                // 和提示条、导出规则同一套两层壳
+                // 和提示条、导出规则同一套两层壳, 宽度按方案 B 放到 320
                 div()
-                    .w(px(288.))
+                    .w(px(320.))
                     .rounded(px(16.))
                     .border_1()
                     .border_color(border)
@@ -2627,37 +2865,28 @@ impl PbixApp {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .gap(px(10.))
                             .rounded(px(11.))
                             .border_1()
                             .border_color(border)
                             .bg(surface)
-                            .px(px(14.))
-                            .py(px(12.))
+                            .px(px(16.))
+                            .pt(px(14.))
+                            .pb(px(12.))
                             .child(
                                 div()
                                     .flex()
-                                    .items_baseline()
+                                    .items_center()
                                     .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_baseline()
-                                            .gap_2()
-                                            .child(div().text_sm().child("检查更新"))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(muted)
-                                                    // 从哪个源查的, 得让用户看见, 否则两个地址结果不同会以为坏了
-                                                    .child(source.label()),
-                                            ),
-                                    )
+                                    .gap(px(8.))
+                                    .child(status)
                                     .child(
                                         div()
                                             .text_xs()
+                                            .font_family("Consolas")
                                             .text_color(muted)
-                                            .child(format!("当前 v{current}")),
+                                            // 从哪个源查的, 得让用户看见, 否则两个地址结果不同会以为坏了
+                                            .child(source.label()),
                                     ),
                             )
                             .child(body)
