@@ -14,8 +14,36 @@ use pbix2csv_core::abf::Abf;
 use pbix2csv_core::csv::{CsvOptions, Sanitize};
 use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
 use pbix2csv_core::metadata::Model;
-use pbix2csv_core::verify::verify_csv_file;
+use pbix2csv_core::parquet_export::export_parquet_table;
+use pbix2csv_core::verify::{verify_csv_file, verify_parquet_file};
 use pbix2csv_core::xpress9::{load_abf, AbfData};
+
+/// 导出格式: 标题栏那个下拉选的.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExportFormat {
+    Csv,
+    Parquet,
+}
+
+impl ExportFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn from_setting(text: &str) -> Self {
+        match text {
+            "parquet" => Self::Parquet,
+            _ => Self::Csv,
+        }
+    }
+}
 
 /// 解压缓冲上限, 超过就走临时文件 + mmap
 const MEMORY_LIMIT: u64 = 256 * 1024 * 1024;
@@ -54,8 +82,9 @@ pub enum Command {
         cancel: Arc<AtomicBool>,
         /// 最多导多少行; None 表示不限
         limit: Option<u64>,
-        /// 导出后是否重读 CSV 校验并写 manifest
+        /// 导出后是否重读文件校验并写 manifest
         verify: bool,
+        format: ExportFormat,
         csv: CsvOptions,
     },
 }
@@ -202,6 +231,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             cancel,
             limit,
             verify,
+            format,
             csv,
         } => {
             let Some(state) = loaded.as_ref() else {
@@ -213,7 +243,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             };
 
             match export(
-                state, &table, columns, &out, cancel, limit, verify, csv, events,
+                state, &table, columns, &out, cancel, limit, verify, format, csv, events,
             ) {
                 Ok(summary) => {
                     let _ = events.send(Event::Exported(summary));
@@ -296,6 +326,7 @@ fn export(
     cancel: Arc<AtomicBool>,
     limit: Option<u64>,
     verify: bool,
+    format: ExportFormat,
     csv: CsvOptions,
     events: &Sender<Event>,
 ) -> Result<ExportSummary, String> {
@@ -313,9 +344,6 @@ fn export(
         Some(n) => target.rows.min(n),
         None => target.rows,
     };
-
-    let file = std::fs::File::create(out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
-    let writer = std::io::BufWriter::with_capacity(4 << 20, file);
 
     let started = Instant::now();
     let mut progress = |event: ExportProgress| {
@@ -353,15 +381,31 @@ fn export(
         csv,
     };
 
-    let stats = export_table(
-        &abf,
-        state.data.as_slice(),
-        target,
-        &options,
-        writer,
-        &mut progress,
-    )
-    .map_err(|e| e.to_string())?;
+    let stats = match format {
+        ExportFormat::Csv => {
+            let file = std::fs::File::create(out)
+                .map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
+            let writer = std::io::BufWriter::with_capacity(4 << 20, file);
+            export_table(
+                &abf,
+                state.data.as_slice(),
+                target,
+                &options,
+                writer,
+                &mut progress,
+            )
+            .map_err(|e| e.to_string())?
+        }
+        ExportFormat::Parquet => export_parquet_table(
+            &abf,
+            state.data.as_slice(),
+            target,
+            &options,
+            out,
+            &mut progress,
+        )
+        .map_err(|e| e.to_string())?,
+    };
 
     let mut verified = false;
 
@@ -376,24 +420,36 @@ fn export(
             ));
         }
 
-        // 重新按 RFC 4180 解析一遍 CSV, 核对每行列数与总行数, 同时算 sha256;
         // 进度最多 120ms 报一次, 别把事件通道塞满
         let mut last_emit = Instant::now() - Duration::from_millis(500);
-        let report = match verify_csv_file(
-            out,
-            csv_for_manifest.delimiter,
-            manifest_columns.len(),
-            stats.rows,
-            |read, total| {
-                if read >= total || last_emit.elapsed() >= Duration::from_millis(120) {
-                    last_emit = Instant::now();
-                    let _ = events.send(Event::Verifying {
-                        bytes: read,
-                        total,
-                    });
-                }
-            },
-        ) {
+        let mut on_verify_progress = |read: u64, total_bytes: u64| {
+            if read >= total_bytes || last_emit.elapsed() >= Duration::from_millis(120) {
+                last_emit = Instant::now();
+                let _ = events.send(Event::Verifying {
+                    bytes: read,
+                    total: total_bytes,
+                });
+            }
+        };
+
+        let report = match format {
+            // CSV: 重新按 RFC 4180 解析一遍, 核对每行列数与总行数, 同时算 sha256
+            ExportFormat::Csv => verify_csv_file(
+                out,
+                csv_for_manifest.delimiter,
+                manifest_columns.len(),
+                stats.rows,
+                &mut on_verify_progress,
+            ),
+            // Parquet: 读文件尾元数据核对行列, 再算 sha256
+            ExportFormat::Parquet => verify_parquet_file(
+                out,
+                manifest_columns.len(),
+                stats.rows,
+                &mut on_verify_progress,
+            ),
+        };
+        let report = match report {
             Ok(report) => report,
             Err(err) => {
                 let _ = std::fs::remove_file(out);
@@ -409,14 +465,15 @@ fn export(
             .unwrap_or_else(|| "export".to_string());
         let manifest_path = dir.join(format!("{stem}.manifest.json"));
         let exported_at = local_timestamp();
-        let document = serde_json::json!({
+        let mut document = serde_json::json!({
             "tool": "pbix2csv",
             "version": env!("CARGO_PKG_VERSION"),
             "exported_at": exported_at,
             "verified": true,
+            "format": format.as_str(),
             "source_pbix": state.path.display().to_string(),
             "table": table,
-            "csv": out.display().to_string(),
+            "output": out.display().to_string(),
             "columns": manifest_columns,
             "column_count": manifest_columns.len(),
             "rows": stats.rows,
@@ -425,7 +482,14 @@ fn export(
             "bytes": report.bytes,
             "sha256": report.sha256,
             "elapsed_ms": export_elapsed.as_millis() as u64,
-            "csv_options": {
+            "verify": {
+                "rows": report.rows,
+                "columns": report.columns,
+                "sha256": report.sha256,
+            }
+        });
+        if format == ExportFormat::Csv {
+            document["csv_options"] = serde_json::json!({
                 "delimiter": (csv_for_manifest.delimiter as char).to_string(),
                 "quote_all": csv_for_manifest.quote_all,
                 "quote_to": csv_for_manifest.quote_to.map(|ch| ch.to_string()),
@@ -435,13 +499,8 @@ fn export(
                     Sanitize::Space => "space",
                 },
                 "null_text": csv_for_manifest.null_text,
-            },
-            "verify": {
-                "rows": report.rows,
-                "columns": report.columns,
-                "sha256": report.sha256,
-            }
-        });
+            });
+        }
         let text = serde_json::to_string_pretty(&document)
             .map_err(|err| format!("校验通过, 但序列化校验文件失败: {err}"))?;
         std::fs::write(&manifest_path, text)

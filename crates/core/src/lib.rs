@@ -11,6 +11,7 @@ pub mod error;
 pub mod export;
 pub mod format;
 pub mod metadata;
+pub mod parquet_export;
 pub mod probe;
 pub mod sha256;
 pub mod verify;

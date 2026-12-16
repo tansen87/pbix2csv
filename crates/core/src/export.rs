@@ -17,7 +17,7 @@ use crate::column::{
 use crate::csv::{CsvOptions, CsvSink};
 use crate::dictionary::{Dictionary, Value};
 use crate::format::render_value;
-use crate::metadata::{ColumnInfo, TableInfo};
+use crate::metadata::{AmoType, ColumnInfo, TableInfo};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Default)]
@@ -73,15 +73,62 @@ struct PartCursor<'a> {
     seg: usize,
 }
 
-struct ColumnStream<'a> {
-    col: &'a ColumnInfo,
+/// 导出 Parquet 时用的带类型单元格(和 CSV 的文本单元格一一对应).
+#[derive(Debug, Clone)]
+pub(crate) enum Cell {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Bool(bool),
+    /// DateTime: 自 1970-01-01 UTC 起的毫秒
+    TimestampMs(i64),
+    /// Decimal: 放大 10^4 的整数
+    Decimal(i64),
+}
+
+const OLE_UNIX_OFFSET_MS: i64 = 25_569 * 86_400_000;
+
+fn ole_days_to_unix_ms(days: f64) -> i64 {
+    let total_ms = (days * 86_400_000.0).round();
+    if !total_ms.is_finite() {
+        return 0;
+    }
+    (total_ms as i128 - OLE_UNIX_OFFSET_MS as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn ticks_to_unix_ms(ticks: i64) -> i64 {
+    let ms = (ticks as i128).div_euclid(10_000);
+    (ms - OLE_UNIX_OFFSET_MS as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn cell_from_value(ty: AmoType, v: Value<'_>) -> Cell {
+    match (ty, v) {
+        (AmoType::String, Value::Text(s)) => Cell::Text(s.to_string()),
+        (AmoType::Int64, Value::Int(i)) => Cell::Int(i),
+        (AmoType::Int64, Value::Real(f)) => Cell::Real(f),
+        (AmoType::Double, Value::Real(f)) => Cell::Real(f),
+        (AmoType::Double, Value::Int(i)) => Cell::Real(i as f64),
+        (AmoType::Decimal, Value::Int(i)) => Cell::Decimal(i),
+        (AmoType::Decimal, Value::Real(f)) => Cell::Decimal((f * 10_000.0).round() as i64),
+        (AmoType::DateTime, Value::Real(f)) => Cell::TimestampMs(ole_days_to_unix_ms(f)),
+        (AmoType::DateTime, Value::Int(i)) => Cell::TimestampMs(ticks_to_unix_ms(i)),
+        (AmoType::Bool, Value::Int(i)) => Cell::Bool(i != 0),
+        (AmoType::Bool, Value::Real(f)) => Cell::Bool(f != 0.0),
+        // 其他类型或类型对不上时, 退化成和 CSV 一样的文本, 不丢数据
+        (ty, v) => Cell::Text(render_value(ty, v)),
+    }
+}
+
+pub(crate) struct ColumnStream<'a> {
+    pub(crate) col: &'a ColumnInfo,
     dict: Option<Dictionary>,
     parts: Vec<PartCursor<'a>>,
     cur_part: usize,
 }
 
 impl<'a> ColumnStream<'a> {
-    fn build(abf: &Abf, data: &'a [u8], col: &'a ColumnInfo) -> Result<Self> {
+    pub(crate) fn build(abf: &Abf, data: &'a [u8], col: &'a ColumnInfo) -> Result<Self> {
         let dict = match col.dictionary.as_deref() {
             Some(name) => {
                 let entry = abf
@@ -136,8 +183,58 @@ impl<'a> ColumnStream<'a> {
         })
     }
 
-    fn segment_count(&self) -> usize {
+    pub(crate) fn segment_count(&self) -> usize {
         self.parts.iter().map(|p| p.metas.len()).sum()
+    }
+
+    /// Parquet 用的带类型版本: 与 [`Self::next_segment`] 走同一套游标/解码,
+    /// 只是把值保留成类型而不是先转成文本.
+    pub(crate) fn next_segment_cells(&mut self) -> Result<Option<Vec<Cell>>> {
+        loop {
+            if self.cur_part >= self.parts.len() {
+                return Ok(None);
+            }
+            if self.parts[self.cur_part].seg >= self.parts[self.cur_part].metas.len() {
+                self.cur_part += 1;
+                continue;
+            }
+
+            let part = &mut self.parts[self.cur_part];
+            let meta = part.metas[part.seg].clone();
+            part.seg += 1;
+
+            let Some(seg) = next_idf_segment(part.idf, &mut part.pos)? else {
+                return Ok(None);
+            };
+
+            let ids = decode_segment_ids(&seg, &meta);
+            let mut out = Vec::with_capacity(ids.len());
+
+            match &self.dict {
+                Some(dict) => {
+                    for id in ids {
+                        out.push(match dict.lookup(id) {
+                            Some(v) => cell_from_value(self.col.ty, v),
+                            None => Cell::Null,
+                        });
+                    }
+                }
+                None => {
+                    for id in ids {
+                        if id == XM_DATA_ID_NULL {
+                            out.push(Cell::Null);
+                        } else {
+                            out.push(match value_of(id, self.col.base_id, self.col.magnitude) {
+                                Some(raw) => cell_from_value(self.col.ty, Value::Real(raw)),
+                                None => Cell::Null,
+                            });
+                        }
+                    }
+                }
+            }
+
+            return Ok(Some(out));
+        }
     }
 
     /// 解下一段;走到末尾返回 None.

@@ -29,7 +29,7 @@ use gpui_kit::*;
 use pbix2csv_core::csv::{CsvOptions, Sanitize};
 use serde::{Deserialize, Serialize};
 
-use crate::worker::{Command, Event, ExportSummary, TableView, Worker};
+use crate::worker::{Command, Event, ExportFormat, ExportSummary, TableView, Worker};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
@@ -81,6 +81,9 @@ struct Settings {
     /// 每张表最多导多少行(纯数字文本); 留空表示不限
     #[serde(default)]
     row_limit: String,
+    /// 导出格式: csv / parquet
+    #[serde(default = "default_export_format")]
+    export_format: String,
     /// 导出后重读 CSV 校验并写 manifest
     #[serde(default = "default_true")]
     verify_after_export: bool,
@@ -118,6 +121,10 @@ fn default_delimiter() -> String {
     ",".to_string()
 }
 
+fn default_export_format() -> String {
+    "csv".to_string()
+}
+
 /// 把界面上的"行数上限"文本解析成行数; 空(或只有分隔符)表示不限.
 fn parse_row_limit(text: &str) -> Result<Option<u64>, String> {
     let cleaned: String = text
@@ -144,6 +151,7 @@ impl Default for Settings {
             delimiter: default_delimiter(),
             sanitize_space: true,
             row_limit: String::new(),
+            export_format: default_export_format(),
             verify_after_export: true,
             null_text: String::new(),
             dark: false,
@@ -714,6 +722,12 @@ pub struct PbixApp {
     limit_input: Entity<InputState>,
     /// 本次导出生效的行数上限(开导时解析一次, 导出途中改设置不影响当前这批)
     export_limit: Option<u64>,
+    /// 当前下拉选中的导出格式(下一次导出生效)
+    export_format: ExportFormat,
+    /// 这一批导出固定用的格式; 导出途中改下拉不影响当前队列
+    batch_format: ExportFormat,
+    /// 标题栏导出按钮左边的格式下拉: CSV / Parquet
+    format_select: Entity<SelectState<SearchableVec<&'static str>>>,
     /// 列清单上方的搜索框; 只过滤显示, 不改勾选
     column_filter: Entity<InputState>,
     /// 检查更新的阶段; 只有点开那张卡片才会去查
@@ -827,6 +841,13 @@ impl PbixApp {
             SPACE_LABELS.to_vec(),
             if settings.sanitize_space { 1 } else { 0 },
         );
+        let export_format = ExportFormat::from_setting(&settings.export_format);
+        let format_select = select_state(
+            window,
+            cx,
+            vec!["CSV", "Parquet"],
+            if export_format == ExportFormat::Parquet { 1 } else { 0 },
+        );
 
         let mut app = Self {
             worker: Arc::new(Worker::spawn()),
@@ -860,6 +881,9 @@ impl PbixApp {
             null_input,
             limit_input,
             export_limit: None,
+            export_format,
+            batch_format: export_format,
+            format_select,
             column_filter,
             update: UpdatePhase::Idle,
             update_checked_at: None,
@@ -926,6 +950,20 @@ impl PbixApp {
             |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
                 if let SelectEvent::Confirm(Some(label)) = event {
                     view.set_sanitize_space(*label == "换成空格", cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &app.format_select,
+            |view, _, event: &SelectEvent<SearchableVec<&'static str>>, cx| {
+                if let SelectEvent::Confirm(Some(label)) = event {
+                    let format = if *label == "Parquet" {
+                        ExportFormat::Parquet
+                    } else {
+                        ExportFormat::Csv
+                    };
+                    view.set_export_format(format, cx);
                 }
             },
         )
@@ -1143,6 +1181,16 @@ impl PbixApp {
         cx.notify();
     }
 
+    fn set_export_format(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
+        if self.export_format == format {
+            return;
+        }
+        self.export_format = format;
+        self.settings.export_format = format.as_str().to_string();
+        self.settings.save();
+        cx.notify();
+    }
+
     fn set_verify_after_export(&mut self, value: bool, cx: &mut Context<Self>) {
         if self.settings.verify_after_export == value {
             return;
@@ -1179,6 +1227,7 @@ impl PbixApp {
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
         self.settings.row_limit = String::new();
+        self.settings.export_format = default_export_format();
         self.settings.verify_after_export = true;
         self.settings.null_text = String::new();
         self.settings.prefix = default_prefix();
@@ -1206,6 +1255,9 @@ impl PbixApp {
         });
         self.space_select.update(cx, |state, cx| {
             state.set_selected_value(&SPACE_LABELS[1], window, cx)
+        });
+        self.format_select.update(cx, |state, cx| {
+            state.set_selected_value(&"CSV", window, cx)
         });
         cx.notify();
     }
@@ -1497,6 +1549,8 @@ impl PbixApp {
             }
         };
         self.export_limit = row_limit;
+        self.export_format = ExportFormat::from_setting(&self.settings.export_format);
+        self.batch_format = self.export_format;
 
         self.settings.null_text = self.null_input.read(cx).value().to_string();
         self.settings.save();
@@ -1553,9 +1607,10 @@ impl PbixApp {
             .map(|t| t.name.clone())
             .unwrap_or_default();
         let out = dir.join(format!(
-            "{}{}.csv",
+            "{}{}.{}",
             safe_prefix(&self.settings.prefix),
-            safe_file_stem(&name)
+            safe_file_stem(&name),
+            self.batch_format.extension()
         ));
 
         // 同名文件先删掉: 免得旧文件比新结果长, 尾巴留在那里变成脏数据
@@ -1600,6 +1655,7 @@ impl PbixApp {
             cancel: self.cancel.clone(),
             limit: self.export_limit,
             verify: self.settings.verify_after_export,
+            format: self.batch_format,
             csv,
         });
         cx.notify();
@@ -3069,6 +3125,21 @@ impl PbixApp {
             })
     }
 
+    /// 标题栏里紧挨导出按钮的格式下拉: CSV(默认) / Parquet.
+    fn render_format_select(&self, _cx: &mut Context<Self>) -> impl IntoElement {
+        let exporting = self.stage == Stage::Exporting;
+        div()
+            .w(px(102.))
+            .flex_shrink_0()
+            .opacity(if exporting { 0.55 } else { 1. })
+            .child(
+                Select::new(&self.format_select)
+                    .id("export-format-select")
+                    .small()
+                    .accessibility_label("导出格式"),
+            )
+    }
+
     /// 标题行里的导出按钮, 紧挨着"CSV 导出规则"那个设置按钮的右边.
     ///
     /// 平时是"导出", 导出中原地变"取消"; 进度不在这里, 交给底部提示条.
@@ -3227,6 +3298,8 @@ impl PbixApp {
                                 },
                             ),
                     )
+                    // 格式下拉紧挨在导出按钮左边
+                    .child(self.render_format_select(cx))
                     // 导出按钮紧挨在标题栏右侧, 再往右才是窗口按钮
                     .child(self.render_export_action(cx))
                     .child(self.render_window_buttons(maximized, cx)),

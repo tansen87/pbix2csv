@@ -192,6 +192,58 @@ pub fn verify_csv_file(
     })
 }
 
+/// Parquet 版校验: 先读文件尾的元数据核对列数与总行数, 再流式计算 SHA-256.
+pub fn verify_parquet_file(
+    path: &Path,
+    expected_columns: usize,
+    expected_rows: u64,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<VerifyReport> {
+    {
+        use parquet::file::reader::FileReader as _;
+
+            let file = File::open(path)?;
+            let reader = parquet::file::reader::SerializedFileReader::new(file)
+            .map_err(|err| Error::Format(format!("校验失败: 无法读取 parquet: {err}")))?;
+        let meta = reader.metadata();
+        let file_meta = meta.file_metadata();
+        let cols = file_meta.schema_descr().num_columns();
+        if cols != expected_columns {
+            return Err(Error::Format(format!(
+                "校验失败: parquet 有 {cols} 列, 期望 {expected_columns} 列"
+            )));
+        }
+        let rows = file_meta.num_rows();
+        if rows < 0 || rows as u64 != expected_rows {
+            return Err(Error::Format(format!(
+                "校验失败: parquet 里有 {rows} 行, 导出统计是 {expected_rows} 行"
+            )));
+        }
+    }
+
+    let mut file = File::open(path)?;
+    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total_read: u64 = 0;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_read += n as u64;
+        hasher.update(&buf[..n]);
+        progress(total_read, total_bytes);
+    }
+
+    Ok(VerifyReport {
+        rows: expected_rows,
+        columns: expected_columns,
+        bytes: total_read,
+        sha256: hasher.finalize_hex(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,3 +19,6 @@ quick-xml = "0.42.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }
+arrow-array = { version = "60.2.0", default-features = false }
+arrow-schema = { version = "60.2.0", default-features = false }
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }

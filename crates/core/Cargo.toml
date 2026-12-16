@@ -14,3 +14,6 @@ rusqlite.workspace = true
 memmap2.workspace = true
 pbix2csv-xpress9 = { workspace = true }
 pbix2csv-xmhuffman = { workspace = true }
+arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
+parquet = { workspace = true }
