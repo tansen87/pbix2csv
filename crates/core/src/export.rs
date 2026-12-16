@@ -301,6 +301,11 @@ pub fn export_table<W: Write>(
             }
         }
 
+        // 一段有一百万行, 老机器写一段要好几秒; 只在段边界报进度会让界面看起来卡死.
+        // 按行数节流: 每 32768 行补报一次(大机器约 20ms, 老机器约 0.2s 一次).
+        const PROGRESS_ROW_STEP: u64 = 32_768;
+        let mut next_emit: u64 = PROGRESS_ROW_STEP;
+
         for r in 0..seg_rows {
             if rows >= limit {
                 break 'outer;
@@ -311,6 +316,14 @@ pub fn export_table<W: Write>(
             }
             sink.write_row(&row)?;
             rows += 1;
+            if rows >= next_emit {
+                next_emit = rows + PROGRESS_ROW_STEP;
+                progress(ExportProgress::Writing {
+                    rows,
+                    segment: s,
+                    segments: seg_count,
+                });
+            }
         }
 
         progress(ExportProgress::Writing {

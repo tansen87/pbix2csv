@@ -1521,7 +1521,7 @@ impl PbixApp {
         self.toast_open = true;
 
         self.stopwatch
-            .update(cx, |stopwatch, cx| stopwatch.start("导出", cx));
+            .update(cx, |stopwatch, cx| stopwatch.start("耗时", cx));
         self.start_next(cx);
         self.start_polling(cx);
         cx.notify();
