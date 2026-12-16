@@ -280,7 +280,7 @@ fn export(
     let options = ExportOptions {
         columns: Some(columns),
         limit: None,
-        include_hidden: false,
+        include_hidden: true,
         cancel: Some(cancel),
         csv,
     };
