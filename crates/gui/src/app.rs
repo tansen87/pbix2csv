@@ -372,7 +372,7 @@ const EOL_LABELS: [&str; 2] = ["CRLF", "LF"];
 const SPACE_LABELS: [&str; 2] = ["保留原样", "换成空格"];
 
 /// 输入框和下拉框共用一个宽度, 右栏就有一列整齐的控件
-const FIELD_W: f32 = 160.;
+const FIELD_W: f32 = 132.;
 
 struct Release {
     version: String,
@@ -742,6 +742,8 @@ pub struct PbixApp {
     settings_nav: SettingsNav,
     /// 设置里的文件名前缀输入框
     prefix_input: Entity<InputState>,
+    /// 设置页顶部的搜索框
+    settings_search: Entity<InputState>,
     /// 导出规则的五组下拉: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行
     delimiter_select: Entity<SelectState<SearchableVec<&'static str>>>,
     quote_select: Entity<SelectState<SearchableVec<&'static str>>>,
@@ -775,6 +777,9 @@ impl PbixApp {
         let column_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名"));
         // 输入框自己是个实体, 敲字只会通知它; 这里订阅一次, 好让列表跟着重画
         cx.observe(&column_filter, |_, _, cx| cx.notify()).detach();
+
+        let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
+        cx.observe(&settings_search, |_, _, cx| cx.notify()).detach();
 
         let limit_now = settings.row_limit.clone();
         let limit_input = cx.new(|cx| {
@@ -891,6 +896,7 @@ impl PbixApp {
             settings_open: false,
             settings_nav: SettingsNav::Appearance,
             prefix_input,
+            settings_search,
             delimiter_select,
             quote_select,
             quote_char_select,
@@ -2234,6 +2240,8 @@ impl PbixApp {
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
         let hover = cx.theme().muted;
+        // 在米色底上, muted 和底色太接近; 悬停用更深一档的描边色才看得出来
+        let hover_strong = cx.theme().border;
 
         // 两格分段: 主题只有亮暗两档
         let theme_seg = |on_dark: bool, cx: &mut Context<Self>| {
@@ -2331,33 +2339,53 @@ impl PbixApp {
                 ))
         };
 
-        // 一行一项: 左边标签 + 解释, 右边才是控件. 窄窗口也不会把两个分区挤成一坨.
-        let row = |label: &'static str, control: AnyElement, hint: &'static str| {
-            div()
+        let query = self.settings_search.read(cx).value().trim().to_lowercase();
+
+        struct SRow {
+            search: String,
+            el: AnyElement,
+        }
+
+        // 一行一项: 标签 + 解释在一行里, 右边是控件, 和参考图里的行样式一致
+        let row = |label: &'static str, control: AnyElement, hint: &'static str| SRow {
+            search: format!("{label} {hint}").to_lowercase(),
+            el: Self::settings_row(label, control, hint, muted),
+        };
+
+        // 每个分组是一张圆角卡片, 行与行之间用一条小横线隔开; 没有命中搜索的行不显示
+        let section = |title: &'static str, rows: Vec<SRow>| -> Option<AnyElement> {
+            let title_match = query.is_empty() || title.to_lowercase().contains(&query);
+            let visible: Vec<AnyElement> = rows
+                .into_iter()
+                .filter(|r| title_match || r.search.contains(&query))
+                .map(|r| r.el)
+                .collect();
+            if visible.is_empty() {
+                return None;
+            }
+            let mut card = div()
                 .flex()
-                .items_start()
-                .gap_4()
-                .child(
-                    div()
-                        .w(px(168.))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        // 标签行按控件高度(24)排, 文字自然居中, 和右边顶边齐平
-                        .child(div().text_sm().line_height(px(24.)).child(label))
-                        .child(div().text_xs().text_color(muted).child(hint)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .min_h(px(24.))
-                        .justify_end()
-                        .child(control),
-                )
+                .flex_col()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(border)
+                .bg(surface)
+                .overflow_hidden();
+            for (i, r) in visible.into_iter().enumerate() {
+                if i > 0 {
+                    card = card.child(div().h(px(1.)).flex_shrink_0().bg(border));
+                }
+                card = card.child(r);
+            }
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_xs().text_color(muted).child(title))
+                    .child(card)
+                    .into_any_element(),
+            )
         };
 
         let close = div()
@@ -2370,14 +2398,12 @@ impl PbixApp {
             .h(px(22.))
             .rounded(px(6.))
             .text_color(muted)
-            .hover(move |style| style.bg(hover))
+            .hover(move |style| style.bg(hover_strong).text_color(foreground))
             .child(Icon::new(IconName::Close).xsmall())
             .on_click(cx.listener(|view, _, _, cx| view.set_settings_open(false, cx)));
 
         let card = {
-            let primary = cx.theme().primary;
-
-            // 左栏导航: 点哪一项, 右栏切到对应分组
+            // 左栏导航: 点哪一项, 右栏滚到对应分组
             let nav_item = |id: &'static str, label: &'static str, target: SettingsNav, cx: &mut Context<Self>| {
                 let active = self.settings_nav == target;
                 let mut item = div()
@@ -2385,89 +2411,99 @@ impl PbixApp {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .h(px(30.))
+                    .h(px(32.))
                     .px(px(10.))
                     .rounded(px(8.))
                     .text_sm()
                     .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| view.set_settings_nav(target, cx)));
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        let ix = match target {
+                            SettingsNav::Appearance => 0,
+                            SettingsNav::Export => 1,
+                            SettingsNav::Update => 2,
+                            SettingsNav::About => 3,
+                        };
+                        view.settings_search
+                            .update(cx, |state, cx| state.set_value("", window, cx));
+                        view.settings_scroll.scroll_to_top_of_item(ix);
+                        view.set_settings_nav(target, cx);
+                        cx.notify();
+                    }));
+                // 选中项有底色 + 左侧竖条; 鼠标停上去时, 选中项和未选中项都有轻微的底色反馈
                 item = if active {
-                    item.bg(hover)
+                    item.bg(surface)
                         .text_color(foreground)
                         .font_weight(FontWeight::MEDIUM)
+                        .hover(move |style| style.bg(hover_strong))
                 } else {
                     item.text_color(muted)
-                        .hover(move |style| style.bg(hover.opacity(0.55)))
+                        .hover(move |style| style.bg(hover_strong).text_color(foreground))
                 };
-                let bar = active
-                    .then(|| div().w(px(3.)).h(px(14.)).rounded(px(2.)).bg(primary));
-                item.children(bar).child(label).into_any_element()
+                item.child(label).into_any_element()
             };
 
-            // 右栏: 按当前导航分组渲染, 开关统一用 Switch
-            let pane: AnyElement = match self.settings_nav {
-                SettingsNav::Appearance => div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(row(
-                        "主题",
-                        theme_seg(self.dark, cx).into_any_element(),
-                        "亮暗切换只影响界面",
-                    ))
+// 右栏不再按导航切换内容: 四组设置在同一页里从上到下排开,
+            // 每一组是一张卡片, 左边的导航只负责跳到对应分组.
+            let appearance_section = section(
+                "外观",
+                vec![row(
+                    "主题",
+                    theme_seg(self.dark, cx).into_any_element(),
+                    "亮暗切换只影响界面",
+                )],
+            );
+            let mut export_rows: Vec<SRow> = self
+                .csv_rule_rows(cx)
+                .into_iter()
+                .map(|(label, hint, el)| SRow {
+                    search: format!("{label} {hint}").to_lowercase(),
+                    el,
+                })
+                .collect();
+            export_rows.push(row(
+                "行数上限",
+                div()
+                    .w(px(FIELD_W))
+                    .child(Input::new(&self.limit_input).small())
                     .into_any_element(),
-
-                SettingsNav::Export => div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    // CSV 导出规则排在前面, 行数上限、文件名前缀和导完动作跟在后面
-                    .child(self.render_csv_rules(cx))
-                    .child(row(
-                        "行数上限",
-                        div()
-                            .w(px(FIELD_W))
-                            .child(Input::new(&self.limit_input).small())
-                            .into_any_element(),
-                        "每张表导前 N 行",
-                    ))
-                    .child(row(
-                        "导出后校验",
-                        Switch::new("set-verify-after")
-                            .checked(self.settings.verify_after_export)
-                            .accessibility_label("导出后校验 CSV")
-                            .on_click(cx.listener(|view, value: &bool, _, cx| {
-                                view.set_verify_after_export(*value, cx);
-                            }))
-                            .into_any_element(),
-                        "重读 CSV 核对行列并写校验文件",
-                    ))
-                    .child(row(
-                        "文件名前缀",
-                        div()
-                            .w(px(FIELD_W))
-                            .child(Input::new(&self.prefix_input).small())
-                            .into_any_element(),
-                        "「前缀+表名.csv」",
-                    ))
-                    .child(row(
-                        "自动打开文件夹",
-                        Switch::new("set-auto-folder")
-                            .checked(self.settings.auto_open_folder)
-                            .accessibility_label("导完后自动打开所在文件夹")
-                            .on_click(cx.listener(|view, value: &bool, _, cx| {
-                                view.set_auto_open_folder(*value, cx)
-                            }))
-                            .into_any_element(),
-                        "导出完成后打开所在目录",
-                    ))
+                "每张表导前 N 行",
+            ));
+            export_rows.push(row(
+                "文件名前缀",
+                div()
+                    .w(px(FIELD_W))
+                    .child(Input::new(&self.prefix_input).small())
                     .into_any_element(),
+                "「前缀+表名.csv」",
+            ));
+            export_rows.push(row(
+                "导出后校验",
+                Switch::new("set-verify-after")
+                    .checked(self.settings.verify_after_export)
+                    .accessibility_label("导出后校验 CSV")
+                    .on_click(cx.listener(|view, value: &bool, _, cx| {
+                        view.set_verify_after_export(*value, cx)
+                    }))
+                    .into_any_element(),
+                "重读 CSV 核对行列并写校验文件",
+            ));
+            export_rows.push(row(
+                "自动打开文件夹",
+                Switch::new("set-auto-folder")
+                    .checked(self.settings.auto_open_folder)
+                    .accessibility_label("导完后自动打开所在文件夹")
+                    .on_click(cx.listener(|view, value: &bool, _, cx| {
+                        view.set_auto_open_folder(*value, cx)
+                    }))
+                    .into_any_element(),
+                "导出完成后打开所在目录",
+            ));
+            let export_section = section("导出", export_rows);
 
-                SettingsNav::Update => div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(row(
+            let update_section = section(
+                "更新",
+                vec![
+                    row(
                         "自动检查更新",
                         Switch::new("set-auto-update")
                             .checked(self.settings.auto_check_update)
@@ -2477,115 +2513,115 @@ impl PbixApp {
                             }))
                             .into_any_element(),
                         "启动时检查一次, 每天最多一次",
-                    ))
-                    .child(row(
+                    ),
+                    row(
                         "更新源",
                         source_seg(
                             UpdateSource::from_setting(&self.settings.update_source),
                             cx,
                         )
                         .into_any_element(),
-                        "国内连 Gitee 更稳, 两个源同一份 release",
-                    ))
-                    .into_any_element(),
+                        "",
+                    ),
+                ],
+            );
 
-                SettingsNav::About => div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
+            let about_section = section(
+                "关于",
+                vec![
+                    row(
+                        "版本",
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION")))
+                            .into_any_element(),
+                        "当前安装的版本号",
+                    ),
+                    row(
+                        "仓库",
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
                             .gap_2()
                             .child(
-                                div()
-                                    .text_xs()
+                                Button::new("set-open-github")
+                                    .ghost()
+                                    .xsmall()
                                     .text_color(muted)
-                                    .child(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION"))),
+                                    .tooltip("在 GitHub 上打开仓库")
+                                    .icon(Icon::default().path("icons/github.svg"))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(UpdateSource::Github.home())
+                                    })),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("set-open-github")
-                                            .ghost()
-                                            .xsmall()
-                                            .text_color(muted)
-                                            .tooltip("在 GitHub 上打开仓库")
-                                            .icon(Icon::default().path("icons/github.svg"))
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.open_url(UpdateSource::Github.home())
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-open-gitee")
-                                            .ghost()
-                                            .xsmall()
-                                            .text_color(muted)
-                                            .tooltip("在 Gitee 上打开仓库")
-                                            .icon(Icon::default().data(GITEE_SVG))
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.open_url(UpdateSource::Gitee.home())
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("set-open-settings")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("打开设置文件")
-                                            .on_click(cx.listener(|view, _, _, _| {
-                                                view.open_settings_file()
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
+                                Button::new("set-open-gitee")
+                                    .ghost()
+                                    .xsmall()
                                     .text_color(muted)
-                                    .child("改动会自动保存"),
+                                    .tooltip("在 Gitee 上打开仓库")
+                                    .icon(Icon::default().data(GITEE_SVG))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.open_url(UpdateSource::Gitee.home())
+                                    })),
                             )
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("set-reset-defaults")
-                                        .outline()
-                                        .small()
-                                        .label("恢复默认")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.reset_defaults(window, cx)
-                                        })),
-                                ),
-                            ),
-                    )
-                    .into_any_element(),
-            };
+                            .into_any_element(),
+                        "在浏览器里打开源码仓库",
+                    ),
+                    row(
+                        "设置文件",
+                        Button::new("set-open-settings")
+                            .ghost()
+                            .xsmall()
+                            .label("打开设置文件")
+                            .on_click(cx.listener(|view, _, _, _| view.open_settings_file()))
+                            .into_any_element(),
+                        "位于软件目录的 data\\settings.json",
+                    ),
+                ],
+            );
 
+            let mut sections: Vec<AnyElement> = Vec::new();
+            for s in [
+                appearance_section,
+                export_section,
+                update_section,
+                about_section,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                sections.push(s);
+            }
+            if sections.is_empty() {
+                sections.push(
+                    div()
+                        .py(px(24.))
+                        .text_xs()
+                        .text_color(muted)
+                        .child("没有匹配的设置")
+                        .into_any_element(),
+                );
+            }
+
+            // 单层卡片: 只保留一圈描边, 不再套"米色外壳 + 内层面板"的两层边框.
+            // 顶部标题、左侧导航、右侧滚动内容和底部操作条之间用留白和细线分组.
             div()
                 .id("settings-card")
                 .w(relative(0.78))
-                .min_w(px(560.))
+                .min_w(px(600.))
                 .max_w(px(760.))
                 .h(relative(0.9))
-                .min_h(px(420.))
+                .min_h(px(440.))
                 .max_h(px(660.))
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .rounded(px(16.))
+                .rounded(px(14.))
                 .border_1()
                 .border_color(border)
                 .bg(page)
-                .p(px(6.))
                 .shadow(vec![
                     BoxShadow::new(px(0.), px(18.), hsla(0., 0., 0., 0.18))
                         .blur_radius(px(20.))
@@ -2594,81 +2630,121 @@ impl PbixApp {
                         .blur_radius(px(6.))
                         .spread_radius(px(-3.)),
                 ])
+                // 卡片内部的点击不要冒泡到遮罩, 否则点控件也会把设置关掉
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .h(px(48.))
+                        .px(px(20.))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("设置"),
+                        )
+                        .child(close),
+                )
                 .child(
                     div()
                         .flex()
-                        .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .gap_3()
-                        .rounded(px(11.))
-                        .border_1()
-                        .border_color(border)
-                        .bg(surface)
-                        .px(px(16.))
-                        .py(px(14.))
                         .child(
                             div()
+                                .w(px(176.))
                                 .flex_shrink_0()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_sm().child("设置"))
-                                .child(close),
+                                .flex_col()
+                                .gap(px(2.))
+                                .px(px(12.))
+                                .pt(px(14.))
+                                .child(nav_item("nav-appearance", "外观", SettingsNav::Appearance, cx))
+                                .child(nav_item("nav-export", "导出", SettingsNav::Export, cx))
+                                .child(nav_item("nav-update", "更新", SettingsNav::Update, cx))
+                                .child(nav_item("nav-about", "关于", SettingsNav::About, cx)),
                         )
                         .child(
                             div()
+                                .relative()
                                 .flex()
+                                .flex_col()
                                 .flex_1()
+                                .min_w_0()
                                 .min_h_0()
-                                .gap_4()
                                 .child(
                                     div()
-                                        .w(px(150.))
                                         .flex_shrink_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(nav_item("nav-appearance", "外观", SettingsNav::Appearance, cx))
-                                        .child(nav_item("nav-export", "导出", SettingsNav::Export, cx))
-                                        .child(nav_item("nav-update", "更新", SettingsNav::Update, cx))
-                                        .child(nav_item("nav-about", "关于", SettingsNav::About, cx)),
+                                        .px(px(20.))
+                                        .pt(px(14.))
+                                        .pb(px(2.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .child(Input::new(&self.settings_search).small()),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .relative()
+                                        .id("settings-pane")
                                         .flex()
                                         .flex_col()
                                         .flex_1()
                                         .min_h_0()
-                                        // 往右让 8px, 滚动条落进面板留白里, 不压右边那排控件
-                                        .mr(px(-8.))
-                                        .child(
-                                            div()
-                                                .id("settings-pane")
-                                                .flex()
-                                                .flex_col()
-                                                .flex_1()
-                                                .min_h_0()
-                                                .overflow_y_scroll()
-                                                .track_scroll(&self.settings_scroll)
-                                                .pr(px(24.))
-                                                .pb_2()
-                                                .child(pane),
-                                        )
-                                        .child(
-                                            Scrollbar::vertical(&self.settings_scroll)
-                                                .id("settings-scrollbar")
-                                                // 平时不占视线, 滚轮一动才浮出来, 停一会儿自己淡出
-                                                .mode(ScrollbarMode::Scrolling)
-                                                .styles(|styles| {
-                                                    styles
-                                                        .track(|track| track.bg(surface).border_color(surface))
-                                                        .track_hover(|track| track.bg(surface).border_color(surface))
-                                                        .track_active(|track| track.bg(surface).border_color(surface))
-                                                }),
-                                        ),
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.settings_scroll)
+                                        .px(px(20.))
+                                        .pt(px(16.))
+                                        .pb(px(16.))
+                                        .gap(px(24.))
+                                        .children(sections),
+                                )
+                                .child(
+                                    Scrollbar::vertical(&self.settings_scroll)
+                                        .id("settings-scrollbar")
+                                        // 平时不占视线, 滚轮一动才浮出来, 停一会儿自己淡出
+                                        .mode(ScrollbarMode::Scrolling)
+                                        .styles(|styles| {
+                                            styles
+                                                .track(|track| track.bg(page).border_color(page))
+                                                .track_hover(|track| track.bg(page).border_color(page))
+                                                .track_active(|track| track.bg(page).border_color(page))
+                                        }),
                                 ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .h(px(52.))
+                        .px(px(20.))
+                        .border_t_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("改动会自动保存"),
+                        )
+                        .child(
+                            div().flex_shrink_0().child(
+                                Button::new("set-reset-defaults")
+                                    .outline()
+                                    .small()
+                                    .label("恢复默认")
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.reset_defaults(window, cx)
+                                    })),
+                            ),
                         ),
                 )
         };
@@ -2684,8 +2760,11 @@ impl PbixApp {
             .items_center()
             .justify_center()
             .bg(hsla(0., 0., 0., 0.28))
-            // 遮罩只负责挡点击和压暗, 不接"点空白关闭": 关窗口只有右上角那个 ×.
-            // 这样卡片里任何控件都不会因为冒泡把窗口关掉.
+            // 点设置卡片外的遮罩关闭; 卡片内部会拦住冒泡, 不会误关.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, _, cx| view.set_settings_open(false, cx)),
+            )
             .occlude()
             .child(card)
             .into_any_element()
@@ -3307,10 +3386,42 @@ impl PbixApp {
             .child(body)
     }
 
+    /// 设置页统一的一行: 标签 | 说明 | 右侧控件, 水平排开.
+    fn settings_row(
+        label: &'static str,
+        control: AnyElement,
+        hint: &'static str,
+        muted: Hsla,
+    ) -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .px(px(16.))
+            .py(px(12.))
+            .child(
+                div()
+                    .w(px(112.))
+                    .flex_shrink_0()
+                    .text_sm()
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(hint),
+            )
+            .child(div().flex_shrink_0().flex().items_center().child(control))
+            .into_any_element()
+    }
+
     /// 设置弹窗"CSV 格式"分组: 分隔符 / 引号 / 引号字符 / 换行 / 字段内换行 / 空值占位.
     ///
     /// 五组规则都是几选一, 用下拉比分段省地方; 宽度和下面的输入框对齐成一列.
-    fn render_csv_rules(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn csv_rule_rows(&self, cx: &mut Context<Self>) -> Vec<(&'static str, &'static str, AnyElement)> {
         let delimiter = self.settings.delimiter.clone();
         let quote_all = self.settings.quote_all;
         let quote_to_underscore = self.settings.quote_to_underscore;
@@ -3321,33 +3432,9 @@ impl PbixApp {
 
         let muted = cx.theme().muted_foreground;
 
-        // 一行一项: 左边标签 + 解释, 右边控件右对齐; 窄窗口时只压右边, 不会串行
+        // 一行一项: 标签 + 说明 + 右侧控件, 和设置页其他卡片行同一个样式
         let row = |label: &'static str, control: AnyElement, hint: &'static str| {
-            div()
-                .flex()
-                .items_start()
-                .gap_4()
-                .child(
-                    div()
-                        .w(px(168.))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        // 标签行按控件高度(24)排, 文字自然居中, 和右边顶边齐平
-                        .child(div().text_sm().line_height(px(24.)).child(label))
-                        .child(div().text_xs().text_color(muted).child(hint)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .min_h(px(24.))
-                        .justify_end()
-                        .child(control),
-                )
+            (label, hint, Self::settings_row(label, control, hint, muted))
         };
 
         let dropdown = |id: &'static str,
@@ -3423,17 +3510,14 @@ impl PbixApp {
             },
         );
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(delimiter_row)
-            .child(quote_row)
-            .child(quote_char_row)
-            .child(eol_row)
-            .child(sanitize_row)
-            .child(null_row)
-            .into_any_element()
+        vec![
+            delimiter_row,
+            quote_row,
+            quote_char_row,
+            eol_row,
+            sanitize_row,
+            null_row,
+        ]
     }
 
     fn render_window_buttons(
