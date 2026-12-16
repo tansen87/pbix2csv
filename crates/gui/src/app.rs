@@ -2686,7 +2686,13 @@ impl PbixApp {
                                         .child(
                                             div()
                                                 .w_full()
-                                                .child(Input::new(&self.settings_search).small()),
+                                                .child(
+                                                    Input::new(&self.settings_search)
+                                                        .small()
+                                                        .bg(surface)
+                                                        .border_1()
+                                                        .border_color(border),
+                                                ),
                                         ),
                                 )
                                 .child(

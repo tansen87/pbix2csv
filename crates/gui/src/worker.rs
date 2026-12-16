@@ -16,7 +16,7 @@ use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
 use pbix2csv_core::metadata::Model;
 use pbix2csv_core::parquet_export::export_parquet_table;
 use pbix2csv_core::verify::{verify_csv_file, verify_parquet_file};
-use pbix2csv_core::xpress9::{load_abf, AbfData};
+use pbix2csv_core::xpress9::{load_abf_cached, AbfData};
 
 /// 导出格式: 标题栏那个下拉选的.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,6 +167,11 @@ impl Worker {
 }
 
 fn run(commands: Receiver<Command>, events: Sender<Event>) {
+    // 启动时顺手清理超过 3 天的旧解压缓存
+    let cache_dir = crate::paths::cache_dir();
+    let _ = std::fs::create_dir_all(&cache_dir);
+    pbix2csv_core::cache::cleanup_expired(&cache_dir, pbix2csv_core::cache::MAX_AGE);
+
     let mut loaded: Option<Loaded> = None;
 
     while let Ok(command) = commands.recv() {
@@ -260,7 +265,8 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
 }
 
 fn open(path: &PathBuf) -> Result<Loaded, String> {
-    let data = load_abf(path, MEMORY_LIMIT).map_err(|e| e.to_string())?;
+    let data = load_abf_cached(path, MEMORY_LIMIT, &crate::paths::cache_dir())
+        .map_err(|e| e.to_string())?;
     let abf = Abf::parse(data.as_slice()).map_err(|e| e.to_string())?;
 
     let entry = abf

@@ -410,6 +410,8 @@ pub struct AbfData {
 enum AbfInner {
     Owned(Vec<u8>),
     Mapped(MappedAbf),
+    /// 缓存文件里的 mmap: 文件要留着给下次复用, Drop 时不能删
+    Cached(memmap2::Mmap),
 }
 
 impl AbfData {
@@ -417,11 +419,12 @@ impl AbfData {
         match &self.inner {
             AbfInner::Owned(v) => v,
             AbfInner::Mapped(m) => m.as_slice(),
+            AbfInner::Cached(m) => m,
         }
     }
 
     pub fn is_mapped(&self) -> bool {
-        matches!(self.inner, AbfInner::Mapped(_))
+        matches!(self.inner, AbfInner::Mapped(_) | AbfInner::Cached(_))
     }
 }
 
@@ -439,6 +442,89 @@ pub fn load_abf(pbix: &Path, memory_limit: u64) -> Result<AbfData> {
         let stats = mapped.stats.clone();
         Ok(AbfData {
             inner: AbfInner::Mapped(mapped),
+            stats,
+        })
+    }
+}
+
+/// 带磁盘缓存的 [`load_abf`]: 解压结果写到 `cache_dir`, 下次打开同一个 PBIX 直接读缓存.
+///
+/// 缓存文件超过 3 天会在每次调用时顺手清掉; 写缓存失败(例如目录只读)会自动退回无缓存路径.
+pub fn load_abf_cached(pbix: &Path, memory_limit: u64, cache_dir: &Path) -> Result<AbfData> {
+    crate::cache::cleanup_expired(cache_dir, crate::cache::MAX_AGE);
+    if std::fs::create_dir_all(cache_dir).is_err() {
+        return load_abf(pbix, memory_limit);
+    }
+    let cache_path = match crate::cache::cache_file_path(cache_dir, pbix) {
+        Ok(path) => path,
+        Err(_) => return load_abf(pbix, memory_limit),
+    };
+
+    // 命中缓存: 校验一下文件还在且有内容
+    if let Ok(meta) = std::fs::metadata(&cache_path) {
+        if meta.is_file() && meta.len() > 0 {
+            let stats = Stats {
+                chunks: 0,
+                groups: 0,
+                bytes: meta.len(),
+            };
+            if let Ok(data) = open_cached_file(&cache_path, memory_limit, stats) {
+                return Ok(data);
+            }
+            let _ = std::fs::remove_file(&cache_path);
+        }
+    }
+
+    // 未命中: 先解压到同目录的临时文件, 成功后再原子改名成正式的缓存文件
+    let tmp_path = cache_path.with_extension(format!("{}.tmp", std::process::id()));
+    let file = match File::create(&tmp_path) {
+        Ok(f) => f,
+        Err(_) => return load_abf(pbix, memory_limit),
+    };
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+    let stats = match decompress_into(pbix, &mut writer) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+    let cached_ready = (|| -> std::io::Result<()> {
+        writer.flush()?;
+        let file = writer
+            .into_inner()
+            .map_err(|e| e.into_error())?;
+        file.sync_all().ok();
+        drop(file);
+        if cache_path.exists() {
+            let _ = std::fs::remove_file(&cache_path);
+        }
+        std::fs::rename(&tmp_path, &cache_path)
+    })();
+    if cached_ready.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return load_abf(pbix, memory_limit);
+    }
+
+    match open_cached_file(&cache_path, memory_limit, stats) {
+        Ok(data) => Ok(data),
+        Err(_) => load_abf(pbix, memory_limit),
+    }
+}
+
+fn open_cached_file(path: &Path, memory_limit: u64, stats: Stats) -> Result<AbfData> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() <= memory_limit {
+        let data = std::fs::read(path)?;
+        Ok(AbfData {
+            inner: AbfInner::Owned(data),
+            stats,
+        })
+    } else {
+        let file = File::open(path)?;
+        let map = unsafe { memmap2::Mmap::map(&file)? };
+        Ok(AbfData {
+            inner: AbfInner::Cached(map),
             stats,
         })
     }
