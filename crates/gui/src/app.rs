@@ -61,6 +61,7 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
     last_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
     include_hidden: bool,
     /// 每个字段都加引号(true) / 只在必要时加(false); 默认只加必要的
     #[serde(default)]
@@ -115,7 +116,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             last_dir: None,
-            include_hidden: false,
+            include_hidden: true,
             quote_all: false,
             quote_to_underscore: true,
             crlf: true,
