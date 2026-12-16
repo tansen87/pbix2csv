@@ -64,24 +64,27 @@ enum Command {
         /// 最多导多少行
         #[arg(long)]
         limit: Option<u64>,
-        /// 引号策略: all(默认)或 minimal
-        #[arg(long, default_value = "all")]
+        /// 分隔符: ,(默认) / | / ; / ^
+        #[arg(long, default_value = ",")]
+        delimiter: String,
+        /// 引号策略: minimal(默认)或 all
+        #[arg(long, default_value = "minimal")]
         quote: String,
         /// 换行: crlf(默认)或 lf
         #[arg(long, default_value = "crlf")]
         eol: String,
-        /// 把 CR/LF/TAB 压成空格: none(默认)或 space
-        #[arg(long, default_value = "none")]
+        /// 把 CR/LF/TAB 换成空格: space(默认)或 none
+        #[arg(long, default_value = "space")]
         sanitize: String,
         /// 空值写成什么文本
         #[arg(long, default_value = "")]
         null_text: String,
-        /// 把字段内的双引号换成这个字符(例如 `_`), 不填就按 RFC 4180 双写成 ""
+        /// 字段内的双引号换成这个字符, 默认 `_`; 写 none 表示按 RFC 4180 双写成 ""
+        #[arg(long, default_value = "_")]
+        quote_to: String,
+        /// 不导出隐藏列(默认包含隐藏列, 与 GUI 一致)
         #[arg(long)]
-        quote_to: Option<char>,
-        /// 连隐藏列一起导
-        #[arg(long)]
-        include_hidden: bool,
+        exclude_hidden: bool,
     },
 
     /// 解一列的值(S4:目前只支持无字典的数值列)
@@ -333,12 +336,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             out,
             columns,
             limit,
+            delimiter,
             quote,
             eol,
             sanitize,
             null_text,
             quote_to,
-            include_hidden,
+            exclude_hidden,
         } => {
             use pbix2csv_core::csv::{CsvOptions, Sanitize};
             use pbix2csv_core::export::{export_table, ExportOptions};
@@ -359,17 +363,53 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .find(|t| t.name == table)
                 .ok_or_else(|| format!("模型里没有表 {table:?}"))?;
 
+            let delimiter_byte = match delimiter.as_str() {
+                "," => b',',
+                "|" => b'|',
+                ";" => b';',
+                "^" => b'^',
+                other => {
+                    return Err(format!("不支持的分隔符 {other:?}, 只能是 , | ; ^").into())
+                }
+            };
+            let quote_all = match quote.as_str() {
+                "all" => true,
+                "minimal" => false,
+                other => {
+                    return Err(format!("不支持的引号策略 {other:?}, 只能是 minimal 或 all").into())
+                }
+            };
+            let crlf = match eol.as_str() {
+                "crlf" => true,
+                "lf" => false,
+                other => return Err(format!("不支持的换行方式 {other:?}, 只能是 crlf 或 lf").into()),
+            };
+            let sanitize = match sanitize.as_str() {
+                "space" => Sanitize::Space,
+                "none" => Sanitize::None,
+                other => {
+                    return Err(format!("不支持的 sanitize {other:?}, 只能是 space 或 none").into())
+                }
+            };
+            let quote_to = match quote_to.as_str() {
+                "" | "none" | "None" | "NONE" => None,
+                text => {
+                    let mut chars = text.chars();
+                    let ch = chars.next().unwrap();
+                    if chars.next().is_some() {
+                        return Err("--quote-to 只能是单个字符, 或 none".into());
+                    }
+                    Some(ch)
+                }
+            };
+
             let csv_opts = CsvOptions {
-                quote_all: quote != "minimal",
-                crlf: eol != "lf",
-                sanitize: if sanitize == "space" {
-                    Sanitize::Space
-                } else {
-                    Sanitize::None
-                },
+                delimiter: delimiter_byte,
+                quote_all,
+                crlf,
+                sanitize,
                 null_text,
                 quote_to,
-                ..Default::default()
             };
             let opts = ExportOptions {
                 columns: columns.map(|s| {
@@ -379,7 +419,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         .collect()
                 }),
                 limit,
-                include_hidden,
+                include_hidden: !exclude_hidden,
                 cancel: None,
                 csv: csv_opts,
             };
