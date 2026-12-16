@@ -78,6 +78,9 @@ struct Settings {
     /// 字段里的 CR / LF / TAB 换成空格; 只认行的下游工具靠这一项防错行
     #[serde(default = "default_true")]
     sanitize_space: bool,
+    /// 每张表最多导多少行(纯数字文本); 留空表示不限
+    #[serde(default)]
+    row_limit: String,
     #[serde(default)]
     null_text: String,
     /// 上次用的主题: true 暗色 / false 亮色
@@ -112,6 +115,21 @@ fn default_delimiter() -> String {
     ",".to_string()
 }
 
+/// 把界面上的"行数上限"文本解析成行数; 空(或只有分隔符)表示不限.
+fn parse_row_limit(text: &str) -> Result<Option<u64>, String> {
+    let cleaned: String = text
+        .chars()
+        .filter(|ch| !matches!(ch, ',' | '，' | '_' | ' ' | '\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    match cleaned.parse::<u64>() {
+        Ok(n) if n > 0 => Ok(Some(n)),
+        _ => Err("行数上限要填正整数，留空表示不限".to_string()),
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -122,6 +140,7 @@ impl Default for Settings {
             crlf: true,
             delimiter: default_delimiter(),
             sanitize_space: true,
+            row_limit: String::new(),
             null_text: String::new(),
             dark: false,
             prefix: default_prefix(),
@@ -666,6 +685,10 @@ pub struct PbixApp {
     cancel_requested: bool,
     polling: bool,
     null_input: Entity<InputState>,
+    /// 设置里「行数上限」的输入框; 空表示不限
+    limit_input: Entity<InputState>,
+    /// 本次导出生效的行数上限(开导时解析一次, 导出途中改设置不影响当前这批)
+    export_limit: Option<u64>,
     /// 列清单上方的搜索框; 只过滤显示, 不改勾选
     column_filter: Entity<InputState>,
     /// 检查更新的阶段; 只有点开那张卡片才会去查
@@ -713,6 +736,23 @@ impl PbixApp {
         let column_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名"));
         // 输入框自己是个实体, 敲字只会通知它; 这里订阅一次, 好让列表跟着重画
         cx.observe(&column_filter, |_, _, cx| cx.notify()).detach();
+
+        let limit_now = settings.row_limit.clone();
+        let limit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("留空则不限行数")
+                .default_value(limit_now)
+        });
+        // 和前缀一样边打边存; 非法内容在点导出时再拦
+        cx.observe(&limit_input, |view, _, cx| {
+            let value = view.limit_input.read(cx).value().to_string();
+            if view.settings.row_limit != value {
+                view.settings.row_limit = value;
+                view.settings.save();
+                cx.notify();
+            }
+        })
+        .detach();
 
         let prefix_now = settings.prefix.clone();
         let prefix_input = cx.new(|cx| {
@@ -791,6 +831,8 @@ impl PbixApp {
             cancel_requested: false,
             polling: false,
             null_input,
+            limit_input,
+            export_limit: None,
             column_filter,
             update: UpdatePhase::Idle,
             update_checked_at: None,
@@ -1100,11 +1142,14 @@ impl PbixApp {
         self.settings.crlf = true;
         self.settings.delimiter = default_delimiter();
         self.settings.sanitize_space = true;
+        self.settings.row_limit = String::new();
         self.settings.null_text = String::new();
         self.settings.prefix = default_prefix();
         self.settings.save();
 
         self.null_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.limit_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.prefix_input.update(cx, |state, cx| {
             state.set_value(default_prefix(), window, cx)
@@ -1400,6 +1445,20 @@ impl PbixApp {
             return;
         }
 
+        self.settings.row_limit = self.limit_input.read(cx).value().to_string();
+        let row_limit = match parse_row_limit(&self.settings.row_limit) {
+            Ok(limit) => limit,
+            Err(message) => {
+                self.error = Some(message);
+                self.toast_open = true;
+                self.settings_nav = SettingsNav::Export;
+                self.settings_open = true;
+                cx.notify();
+                return;
+            }
+        };
+        self.export_limit = row_limit;
+
         self.settings.null_text = self.null_input.read(cx).value().to_string();
         self.settings.save();
 
@@ -1480,7 +1539,11 @@ impl PbixApp {
         };
 
         self.rows_done = 0;
-        self.rows_total = self.tables.get(table_ix).map(|t| t.rows).unwrap_or(0);
+        let full_rows = self.tables.get(table_ix).map(|t| t.rows).unwrap_or(0);
+        self.rows_total = match self.export_limit {
+            Some(limit) => full_rows.min(limit),
+            None => full_rows,
+        };
         self.segment = 0;
         self.segments = 0;
         // 一开局就是建流阶段: 先给个"准备列 1/N", 别让界面停在 0 / 总数 行上
@@ -1493,20 +1556,27 @@ impl PbixApp {
             columns,
             out,
             cancel: self.cancel.clone(),
+            limit: self.export_limit,
             csv,
         });
         cx.notify();
     }
 
     fn finish_batch(&mut self, cx: &mut Context<Self>) {
-        let count = self.queue.len();
+        let done_count = self.queue.len();
         self.stage = Stage::Done;
         self.current_table = None;
         self.queue.clear();
         self.queue_pos = 0;
         self.stopwatch.update(cx, |stopwatch, cx| stopwatch.stop(cx));
-        if count > 1 {
-            self.notice = Some(format!("已导出 {count} 张表, 都在 pbix 同目录"));
+        let limit_note = self
+            .export_limit
+            .map(|n| format!(", 每张最多 {n} 行"))
+            .unwrap_or_default();
+        if done_count > 1 {
+            self.notice = Some(format!("已导出 {done_count} 张表{limit_note}, 都在 pbix 同目录"));
+        } else if self.export_limit.is_some() {
+            self.notice = Some(format!("已导出 1 张表{limit_note}"));
         }
         // 一批导完就去开目录, 省一次手动找文件
         if self.settings.auto_open_folder {
@@ -2211,15 +2281,23 @@ impl PbixApp {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    // CSV 导出规则排在前面, 文件名前缀和导完动作跟在后面
+                    // CSV 导出规则排在前面, 行数上限、文件名前缀和导完动作跟在后面
                     .child(self.render_csv_rules(cx))
+                    .child(row(
+                        "行数上限",
+                        div()
+                            .w(px(FIELD_W))
+                            .child(Input::new(&self.limit_input).small())
+                            .into_any_element(),
+                        "每张表导前 N 行",
+                    ))
                     .child(row(
                         "文件名前缀",
                         div()
                             .w(px(FIELD_W))
                             .child(Input::new(&self.prefix_input).small())
                             .into_any_element(),
-                        "「前缀+表名.csv」, 写在 pbix 同目录",
+                        "「前缀+表名.csv」",
                     ))
                     .child(row(
                         "自动打开文件夹",

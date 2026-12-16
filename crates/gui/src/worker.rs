@@ -49,6 +49,8 @@ pub enum Command {
         columns: Vec<String>,
         out: PathBuf,
         cancel: Arc<AtomicBool>,
+        /// 最多导多少行; None 表示不限
+        limit: Option<u64>,
         csv: CsvOptions,
     },
 }
@@ -187,6 +189,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             columns,
             out,
             cancel,
+            limit,
             csv,
         } => {
             let Some(state) = loaded.as_ref() else {
@@ -197,7 +200,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
                 return;
             };
 
-            match export(state, &table, columns, &out, cancel, csv, events) {
+            match export(state, &table, columns, &out, cancel, limit, csv, events) {
                 Ok(summary) => {
                     let _ = events.send(Event::Exported(summary));
                 }
@@ -234,6 +237,7 @@ fn export(
     columns: Vec<String>,
     out: &PathBuf,
     cancel: Arc<AtomicBool>,
+    limit: Option<u64>,
     csv: CsvOptions,
     events: &Sender<Event>,
 ) -> Result<ExportSummary, String> {
@@ -246,7 +250,11 @@ fn export(
         .find(|t| t.name == table)
         .ok_or_else(|| format!("模型里没有表 {table:?}"))?;
 
-    let total = target.rows;
+    // 进度条的分母要跟实际上限一致, 否则设了上限就永远到不了 100%
+    let total = match limit {
+        Some(n) => target.rows.min(n),
+        None => target.rows,
+    };
 
     let file = std::fs::File::create(out).map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
     let writer = std::io::BufWriter::with_capacity(4 << 20, file);
@@ -279,7 +287,7 @@ fn export(
 
     let options = ExportOptions {
         columns: Some(columns),
-        limit: None,
+        limit,
         include_hidden: true,
         cancel: Some(cancel),
         csv,
