@@ -1,6 +1,6 @@
 [package]
 name = "pbix2csv-gui"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT"
 description = "pbix2csv 桌面端(gpui-kit)"
