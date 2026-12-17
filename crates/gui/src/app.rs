@@ -4586,8 +4586,8 @@ impl PbixApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px_3()
+                    .gap(px(4.))
+                    .px_2()
                     .h_9()
                     .child(self.render_select_toggle(
                         "tables-toggle",
@@ -4596,8 +4596,35 @@ impl PbixApp {
                         false,
                         cx,
                     ))
-                    .child(div().text_xs().text_color(muted).child("表"))
-                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("表"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{included_total}/{table_total}")),
+                    )
+                    // 搜索框和表头、展开/收起全部压在同一行里: 浅底色输入框, 不带搜索图标
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(56.))
+                            .child(
+                                Input::new(&self.table_filter)
+                                    .small()
+                                    .cleanable(true)
+                                    .bordered(false)
+                                    .bg(cx.theme().muted)
+                                    .rounded(px(7.)),
+                            ),
+                    )
                     .child(
                         Button::new("tables-expand-all")
                             .ghost()
@@ -4605,6 +4632,7 @@ impl PbixApp {
                             .text_color(muted)
                             .icon(Icon::default().data(EXPAND_ALL_SVG))
                             .tooltip("全部展开")
+                            .tooltip_placement(gpui_kit::base::Placement::Bottom)
                             .disabled(self.files.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| view.set_all_expanded(true, cx))),
                     )
@@ -4615,32 +4643,9 @@ impl PbixApp {
                             .text_color(muted)
                             .icon(Icon::default().data(COLLAPSE_ALL_SVG))
                             .tooltip("全部收起")
+                            .tooltip_placement(gpui_kit::base::Placement::Bottom)
                             .disabled(self.files.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| view.set_all_expanded(false, cx))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{included_total} / {table_total}")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .px_2()
-                    .pb_2()
-                    .child(
-                        div()
-                            .w_full()
-                            .child(
-                                Input::new(&self.table_filter)
-                                    .small()
-                                    .cleanable(true)
-                                    .bg(cx.theme().popover)
-                                    .border_1()
-                                    .border_color(cx.theme().border),
-                            ),
                     ),
             )
             .child(
