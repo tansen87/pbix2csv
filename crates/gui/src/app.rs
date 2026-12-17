@@ -107,6 +107,9 @@ struct Settings {
     /// 从哪个源查更新: `github` / `gitee`
     #[serde(default = "default_update_source")]
     update_source: String,
+    /// 最近打开过的 pbix 路径(新的在前, 最多 10 条)
+    #[serde(default)]
+    recent_files: Vec<String>,
 }
 
 fn default_update_source() -> String {
@@ -160,6 +163,7 @@ impl Default for Settings {
             auto_check_update: true,
             update_checked_on: String::new(),
             update_source: default_update_source(),
+            recent_files: Vec::new(),
         }
     }
 }
@@ -316,6 +320,13 @@ enum UpdatePhase {
         message: String,
     },
 }
+
+/// 树列表头"全部展开/全部收起"小图标(Lucide chevrons-up-down / chevrons-down-up).
+const EXPAND_ALL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>"#;
+const COLLAPSE_ALL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>"#;
+/// 空页面投放区图标: 上传箭头 + 最近文件图标(Lucide upload / file).
+const UPLOAD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>"#;
+const FILE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>"#;
 
 /// Gitee 官方图标(24 视窗, currentColor); 组件内置图标包里没有, 用内联 SVG 字节.
 const GITEE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M11.984 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12a12 12 0 0 0 12-12A12 12 0 0 0 12 0zm6.09 5.333c.328 0 .593.266.592.593v1.482a.594.594 0 0 1-.593.592H9.777c-.982 0-1.778.796-1.778 1.778v5.63c0 .327.266.592.593.592h5.63c.982 0 1.778-.796 1.778-1.778v-.296a.593.593 0 0 0-.592-.593h-4.15a.59.59 0 0 1-.592-.592v-1.482a.593.593 0 0 1 .593-.592h6.815c.327 0 .593.265.593.592v3.408a4 4 0 0 1-4 4H5.926a.593.593 0 0 1-.593-.593V9.778a4.444 4.444 0 0 1 4.445-4.444h8.296Z"/></svg>"#;
@@ -738,6 +749,8 @@ pub struct PbixApp {
     batch_errors: Vec<String>,
     /// 底部提示条是否显示; 只有用户点 × 才关
     toast_open: bool,
+    /// 提示条的自动关闭计时编号, 避免旧计时器关掉后来的新提示
+    toast_id: u64,
     stage: Stage,
     rows_done: u64,
     rows_total: u64,
@@ -766,6 +779,8 @@ pub struct PbixApp {
     format_select: Entity<SelectState<SearchableVec<&'static str>>>,
     /// 列清单上方的搜索框; 只过滤显示, 不改勾选
     column_filter: Entity<InputState>,
+    /// 左侧表列表上方的搜索框
+    table_filter: Entity<InputState>,
     /// 检查更新的阶段; 只有点开那张卡片才会去查
     update: UpdatePhase,
     /// 上次查完的时刻, 用来显示"x 秒前"
@@ -813,6 +828,9 @@ impl PbixApp {
         let column_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名"));
         // 输入框自己是个实体, 敲字只会通知它; 这里订阅一次, 好让列表跟着重画
         cx.observe(&column_filter, |_, _, cx| cx.notify()).detach();
+
+        let table_filter = cx.new(|cx| InputState::new(window, cx).placeholder("搜索表名"));
+        cx.observe(&table_filter, |_, _, cx| cx.notify()).detach();
 
         let settings_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置"));
         cx.observe(&settings_search, |_, _, cx| cx.notify()).detach();
@@ -911,6 +929,7 @@ impl PbixApp {
             pending_pos: 0,
             batch_errors: Vec::new(),
             toast_open: false,
+            toast_id: 0,
             stage: Stage::Empty,
             rows_done: 0,
             rows_total: 0,
@@ -930,6 +949,7 @@ impl PbixApp {
             batch_format: export_format,
             format_select,
             column_filter,
+            table_filter,
             update: UpdatePhase::Idle,
             update_checked_at: None,
             update_open: false,
@@ -1488,6 +1508,109 @@ impl PbixApp {
         self.load_files(vec![path], cx);
     }
 
+    /// 像队列里追加更多 pbix, 已有的文件保留.
+    fn choose_files_append(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("选择要加入队列的 pbix 文件".into()),
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |view, cx| view.append_files(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn append_files(&mut self, mut files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.stage == Stage::Loading || self.stage == Stage::Exporting {
+            return;
+        }
+        files.retain(|p| is_pbix(p));
+        let existing: Vec<String> = self
+            .files
+            .iter()
+            .map(|f| f.path.to_string_lossy().to_lowercase())
+            .collect();
+        files.retain(|p| !existing.contains(&p.to_string_lossy().to_lowercase()));
+        if files.is_empty() {
+            self.error = Some("没有新的 .pbix 文件可添加".into());
+            self.toast_open = true;
+            cx.notify();
+            return;
+        }
+        self.pending_files = files;
+        self.pending_pos = 0;
+        self.batch_errors.clear();
+        self.batch_mode = true;
+        self.error = None;
+        self.notice = None;
+        self.cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_requested = false;
+        self.stage = Stage::Loading;
+        self.toast_open = true;
+        self.stopwatch
+            .update(cx, |stopwatch, cx| stopwatch.start("耗时", cx));
+        self.load_next_pending(cx);
+        self.start_polling(cx);
+        cx.notify();
+    }
+
+    fn record_recent(&mut self, path: &Path) {
+        let text = path.to_string_lossy().to_string();
+        let key = text.to_lowercase();
+        self.settings.recent_files.retain(|p| p.to_lowercase() != key);
+        self.settings.recent_files.insert(0, text);
+        self.settings.recent_files.truncate(10);
+        self.settings.save();
+    }
+
+    /// 从左侧队列移除一个 pbix.
+    fn remove_file(&mut self, file_ix: usize, cx: &mut Context<Self>) {
+        if self.stage == Stage::Loading || self.stage == Stage::Exporting {
+            return;
+        }
+        if file_ix >= self.files.len() {
+            return;
+        }
+        let active_path = self.files.get(self.active).map(|f| f.path.clone());
+        self.files.remove(file_ix);
+        if self.files.is_empty() {
+            self.active = 0;
+            self.selected = None;
+            self.file = None;
+            self.worker_loaded = None;
+            self.stage = Stage::Empty;
+            self.batch_mode = false;
+            self.queue.clear();
+            self.queue_pos = 0;
+            self.current_table = None;
+            self.error = None;
+            self.notice = None;
+            self.toast_open = false;
+            cx.notify();
+            return;
+        }
+        self.active = active_path
+            .and_then(|p| self.files.iter().position(|f| f.path == p))
+            .unwrap_or(0);
+        let table_len = self
+            .files
+            .get(self.active)
+            .map(|f| f.tables.len())
+            .unwrap_or(0);
+        if self.selected.map(|s| s >= table_len).unwrap_or(true) {
+            self.selected = if table_len > 0 { Some(0) } else { None };
+        }
+        self.file = self.files.get(self.active).map(|f| f.path.clone());
+        self.batch_mode = self.files.len() > 1;
+        self.worker_loaded = None;
+        cx.notify();
+    }
+
     /// 批量选择后只是把模型读进来、列在左侧; 导不导、导哪些由用户点导出决定.
     fn start_batch(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.load_files(files, cx);
@@ -1587,13 +1710,19 @@ impl PbixApp {
             cx.notify();
             return;
         }
-        self.active = 0;
-        self.file = Some(self.files[0].path.clone());
-        self.selected = if self.files[0].tables.is_empty() {
-            None
-        } else {
-            Some(0)
-        };
+        if self.files.get(self.active).is_none() {
+            self.active = 0;
+        }
+        let active_len = self
+            .files
+            .get(self.active)
+            .map(|f| f.tables.len())
+            .unwrap_or(0);
+        if self.selected.map(|s| s >= active_len).unwrap_or(true) {
+            self.selected = if active_len > 0 { Some(0) } else { None };
+        }
+        self.file = self.files.get(self.active).map(|f| f.path.clone());
+        self.batch_mode = self.files.len() > 1;
         self.stage = Stage::Ready;
         if !self.batch_errors.is_empty() {
             let fail = self.batch_errors.len();
@@ -1610,9 +1739,8 @@ impl PbixApp {
                 String::new()
             };
             self.error = Some(format!(
-                "已加载 {}/{} 个文件, 读取失败 {fail} 个: {shown}{more}",
-                self.files.len(),
-                self.pending_files.len()
+                "已加载 {} 个文件, 读取失败 {fail} 个: {shown}{more}",
+                self.files.len()
             ));
             self.toast_open = true;
         } else if self.batch_mode {
@@ -1622,8 +1750,35 @@ impl PbixApp {
                 self.files.len()
             ));
             self.toast_open = true;
+            self.schedule_toast_autoclose(cx);
         }
         cx.notify();
+    }
+
+    /// 「已加载文件」这类提示 5 秒后自动收起; 导出进度、错误提示不受影响.
+    fn schedule_toast_autoclose(&mut self, cx: &mut Context<Self>) {
+        self.toast_id = self.toast_id.wrapping_add(1);
+        let id = self.toast_id;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(5))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_id == id
+                    && view.stage == Stage::Ready
+                    && view.toast_open
+                    && view
+                        .notice
+                        .as_deref()
+                        .map(|s| s.starts_with("已加载"))
+                        .unwrap_or(false)
+                {
+                    view.toast_open = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// 选一张表: 切到它所属的文件, 右侧列清单跟着更新.
@@ -2097,6 +2252,7 @@ impl PbixApp {
                     } else {
                         let path = self.file.clone().unwrap_or_default();
                         let idx = self.files.len();
+                        self.record_recent(&path);
                         self.files.push(new_loaded_file(path, tables));
                         self.worker_loaded = Some(idx);
                         self.pending_pos += 1;
@@ -2616,6 +2772,21 @@ impl PbixApp {
                     // 图标尺寸由按钮尺寸决定(和窗口三键同为 12px), 再把颜色压成 muted,
                     // 不然它会用正文色, 看着比右边的窗口键重. 系统选择框支持多选:
                     // 选一个就是单文件, 选多个自动进批量导出
+                    .children(if !busy && !self.files.is_empty() {
+                        Some(
+                            Button::new("add-files")
+                                .ghost()
+                                .small()
+                                .text_color(muted)
+                                .label("添加")
+                                .tooltip("向队列添加更多 pbix")
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.choose_files_append(cx)
+                                })),
+                        )
+                    } else {
+                        None
+                    })
                     .child(
                         Button::new("choose-file")
                             .ghost()
@@ -4006,24 +4177,188 @@ impl PbixApp {
 
     fn render_empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let hover = cx.theme().muted;
+        let primary = cx.theme().primary;
+
+        let recent: Vec<PathBuf> = self
+            .settings
+            .recent_files
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_file() && is_pbix(p))
+            .take(6)
+            .collect();
+
+        let mut center = div()
+            .w_full()
+            .max_w(px(560.))
+            .flex()
+            .flex_col()
+            .items_center()
+            // 图标 + 文案 + 选择按钮
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .rounded(px(9.))
+                            .bg(primary.opacity(0.10))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::default()
+                                    .data(UPLOAD_SVG)
+                                    .with_size(px(18.))
+                                    .text_color(primary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(11.))
+                            .text_base()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("拖入 .pbix 文件"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(3.))
+                            .text_xs()
+                            .text_color(muted)
+                            .child("也可以点击下方按钮, 一次选择多个文件"),
+                    )
+                    .child(
+                        div().mt(px(14.)).child(
+                            Button::new("choose-file-empty")
+                                .primary()
+                                .label("选择文件")
+                                .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
+                        ),
+                    ),
+            );
+
+        if !recent.is_empty() {
+            let mut list = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(border)
+                .bg(cx.theme().popover)
+                .overflow_hidden();
+            for (ix, path) in recent.iter().enumerate() {
+                let target = path.clone();
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let dir = path
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                let mut row = div()
+                    .id(("recent-file", ix))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover.opacity(0.65)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.load(target.clone(), cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(30.))
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(border)
+                            .bg(border.opacity(0.45))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::default()
+                                    .data(FILE_SVG)
+                                    .with_size(px(15.))
+                                    .text_color(muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_sm().child(name))
+                            .child(
+                                div()
+                                    .mt(px(1.))
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(dir),
+                            ),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .xsmall()
+                            .text_color(muted),
+                    );
+                if ix > 0 {
+                    row = row.border_t_1().border_color(border.opacity(0.7));
+                }
+                list = list.child(row);
+            }
+            center = center.child(
+                div()
+                    .w_full()
+                    .mt(px(30.))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pb(px(4.))
+                            .text_xs()
+                            .text_color(muted)
+                            .child("最近打开"),
+                    )
+                    .child(list),
+            );
+        }
 
         div()
             .id("drop-zone")
             .flex()
             .flex_1()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(muted.opacity(0.06)))
-            .child(div().text_base().child("拖入 .pbix 文件"))
+            .min_h_0()
+            .w_full()
+            .p(px(16.))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(primary.opacity(0.05)))
             .child(
-                div().pt_2().child(
-                    Button::new("choose-file-empty")
-                        .primary()
-                        .label("选择文件")
-                        .on_click(cx.listener(|view, _, _, cx| view.choose_file(cx))),
-                ),
+                div()
+                    .w_full()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(border)
+                    .bg(cx.theme().popover.opacity(0.55))
+                    .px(px(48.))
+                    .py(px(32.))
+                    .child(center),
             )
     }
 
@@ -4031,6 +4366,9 @@ impl PbixApp {
         let muted = cx.theme().muted_foreground;
         // 滚动条的槽要和卡片同色, 只留那根滑块, 不要一条灰带
         let surface = cx.theme().secondary;
+        let query = self.table_filter.read(cx).value().trim().to_lowercase();
+        let filtering = !query.is_empty();
+        let busy = self.stage == Stage::Loading || self.stage == Stage::Exporting;
 
         let mut list = div().flex().flex_col().gap_1();
         if self.files.is_empty() {
@@ -4042,6 +4380,7 @@ impl PbixApp {
                 },
             ));
         }
+        let mut shown_any = false;
 
         for (file_ix, item) in self.files.iter().enumerate() {
             let file_name = item
@@ -4050,7 +4389,19 @@ impl PbixApp {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let checked = item.included.iter().filter(|on| **on).count();
-            let expanded = item.expanded;
+            let file_matches = filtering && file_name.to_lowercase().contains(&query);
+            let matched_indices: Vec<usize> = (0..item.tables.len())
+                .filter(|&ix| {
+                    !filtering
+                        || file_matches
+                        || item.tables[ix].name.to_lowercase().contains(&query)
+                })
+                .collect();
+            if matched_indices.is_empty() {
+                continue;
+            }
+            shown_any = true;
+            let expanded = item.expanded || filtering;
 
             // 树根节点: 整个 pbix 文件; 点击展开/收起下面的表
             list = list.child(
@@ -4090,6 +4441,20 @@ impl PbixApp {
                             .text_xs()
                             .text_color(muted)
                             .child(format!("{checked}/{}", item.tables.len())),
+                    )
+                    .child(
+                        Button::new(("file-remove", file_ix))
+                            .ghost()
+                            .xsmall()
+                            .text_color(muted)
+                            .icon(Icon::new(IconName::Close))
+                            .tooltip("从队列移除")
+                            .tooltip_placement(gpui_kit::base::Placement::Bottom)
+                            .disabled(busy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.stop_propagation();
+                                view.remove_file(file_ix, cx);
+                            })),
                     ),
             );
 
@@ -4105,7 +4470,8 @@ impl PbixApp {
                 .pl(px(8.))
                 .border_l_1()
                 .border_color(cx.theme().border);
-            for (ix, table) in item.tables.iter().enumerate() {
+            for ix in matched_indices {
+                let table = &item.tables[ix];
                 let focused = self.active == file_ix && self.selected == Some(ix);
                 let included = item.included.get(ix).copied().unwrap_or(false);
                 let mark = item.exported.get(ix).cloned().flatten();
@@ -4195,6 +4561,17 @@ impl PbixApp {
             list = list.child(children);
         }
 
+        if !self.files.is_empty() && !shown_any && filtering {
+            list = list.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("没有匹配的表"),
+            );
+        }
+
         let included_total = self.included_count();
         let table_total: usize = self.files.iter().map(|f| f.tables.len()).sum();
         let all_tables = table_total > 0 && included_total == table_total;
@@ -4226,8 +4603,8 @@ impl PbixApp {
                             .ghost()
                             .xsmall()
                             .text_color(muted)
-                            .label("全展开")
-                            .tooltip("展开所有文件")
+                            .icon(Icon::default().data(EXPAND_ALL_SVG))
+                            .tooltip("全部展开")
                             .disabled(self.files.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| view.set_all_expanded(true, cx))),
                     )
@@ -4236,8 +4613,8 @@ impl PbixApp {
                             .ghost()
                             .xsmall()
                             .text_color(muted)
-                            .label("全收起")
-                            .tooltip("收起所有文件")
+                            .icon(Icon::default().data(COLLAPSE_ALL_SVG))
+                            .tooltip("全部收起")
                             .disabled(self.files.is_empty())
                             .on_click(cx.listener(|view, _, _, cx| view.set_all_expanded(false, cx))),
                     )
@@ -4246,6 +4623,24 @@ impl PbixApp {
                             .text_xs()
                             .text_color(muted)
                             .child(format!("{included_total} / {table_total}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .pb_2()
+                    .child(
+                        div()
+                            .w_full()
+                            .child(
+                                Input::new(&self.table_filter)
+                                    .small()
+                                    .cleanable(true)
+                                    .bg(cx.theme().popover)
+                                    .border_1()
+                                    .border_color(cx.theme().border),
+                            ),
                     ),
             )
             .child(
