@@ -14,8 +14,8 @@ pbix2csv-core = { path = "crates/core" }
 pbix2csv-xpress9 = { path = "crates/xpress9" }
 pbix2csv-xmhuffman = { path = "crates/xmhuffman" }
 thiserror = "2"
-zip = "9.9.0"
-quick-xml = "0.42.0"
+zip = "9.10.0"
+quick-xml = "0.43.0"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 memmap2 = "0.9"
 clap = { version = "4", features = ["derive"] }

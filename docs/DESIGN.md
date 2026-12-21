@@ -1013,3 +1013,21 @@ main.rs 顶上一条 `#![cfg_attr(all(windows, not(debug_assertions)), windows_s
 应用侧:`fetch_latest_release` 解析附件(`pick_assets`), 按名字认 `<名字>-setup.exe` 与同名 `.sha256`, 两个都在才给"下载并安装"; 下载到 `%LOCALAPPDATA%\pbix2csv\updates`, 用系统自带 `certutil -hashfile` 算摘要核对(不引 `sha2`), 不一致直接删文件并报错, 一致才 `/S` 跑安装器然后退出. `UpdatePhase` 因此多了 `Downloading` / `Installing` 两态.
 
 Gitee 镜像在同一次 workflow 里做: 建/更 release, 再 `attach_files` 传同样两个附件; 需要仓库 secret `GITEE_TOKEN`, 没配就跳过这一步, 不让 GitHub 那边的发布失败. 不写 `latest.json` —— 应用直接按附件名找, 省掉"清单里的 URL 指向哪个源"这个问题.
+
+### 10.27 CLI 二期对齐
+
+`export` 从"一次一张表、只出 CSV"补齐到与 GUI 同一套导出规则:
+
+```
+pbix2csv export model.pbix --table GL_TEST -o out.csv --verify          # 旧用法保持兼容
+pbix2csv export model.pbix --tables all -o out/ --format parquet --verify
+pbix2csv export a.pbix b.pbix --tables all -o out/ --verify             # 多文件, 失败不中断
+pbix2csv export data/ --tables all -o out/ --recursive --prefix out_
+```
+
+- **多表**: `--table <表名>` 单表模式与旧行为一致(`-o` 是文件); `--tables all` 或 `--tables 表1,表2` 进入目录模式(`-o` 是输出目录), 文件名为 `{prefix}{表名}.{csv|parquet}`, 默认 `prefix=p2c_`, 表名非法字符替换为 `_`; 重复表名自动去重.
+- **批量文件**: `files` 可以传多个 `.pbix` 或目录(`--recursive` 递归找), 多文件输出时每个 pbix 放一个 `<输出目录>/<pbix 文件名>/` 子目录, 避免同名表覆盖; 单个文件失败只记一条失败, 继续后续文件, 最后汇总并以失败退出码结束.
+- **Parquet**: `--format csv|parquet` 复用 `core::parquet_export`, 列/行数上限/隐藏列选项与 CSV 一致.
+- **校验与 manifest**: `--verify` 导出后重读文件: CSV 按 RFC 4180 解析核对每行列数与总行数, Parquet 读文件尾元数据核对, 同时算 SHA-256; 不一致删除输出文件并报错. 通过后写 `<输出文件名>.manifest.json` 到输出文件旁, 字段与 GUI 的 `data/*.manifest.json` 一致(`tool/version/exported_at/format/source_pbix/table/output/columns/rows/table_rows/limit/bytes/sha256/elapsed_ms/verify`, CSV 另带 `csv_options`). manifest 直接手写 JSON, CLI 不新增依赖.
+- **缓存**: 默认走 `load_abf_cached`, 缓存目录是 `<cli 可执行文件目录>/cache`, 与 GUI 共用同一套 `cache_file_path` 与 3 天清理; `--no-cache` 退回纯 `load_abf`, 适合对比排查或临时文件.
+- **验证**: 实测 `small.pbix` 单表 CSV / Parquet `--verify` 通过(manifest 可被 JSON 解析, 行数/列数/sha256 正确); 两文件 `--tables all` 批量导出生成各自子目录与 manifest; 目录里混入损坏 pbix 时好的文件照常导出、坏文件汇总报错且退出码为 1; `--limit` / `--columns` / `--quote all` / `--eol lf` 写入结果与 manifest 一致.

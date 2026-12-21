@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -51,19 +51,41 @@ enum Command {
         files: bool,
     },
 
-    /// 把一张表流式导出成 CSV
+    /// 把表流式导出成 CSV 或 Parquet, 支持多表 / 批量文件 / 校验与 manifest
     Export {
-        file: PathBuf,
+        /// 输入 .pbix(可多个), 也可以是包含 .pbix 的目录
+        #[arg(required = true, num_args = 1..)]
+        files: Vec<PathBuf>,
+        /// 导出一张指定的表(与 --tables 二选一)
         #[arg(long)]
-        table: String,
+        table: Option<String>,
+        /// 导出多张表: all 或逗号分隔的表名(与 --table 二选一)
+        #[arg(long)]
+        tables: Option<String>,
+        /// 单表导出是输出文件路径; 多表或批量导出是输出目录
         #[arg(short, long)]
         out: PathBuf,
-        /// 只导这些列(逗号分隔)
+        /// 只导这些列(逗号分隔, 仅单表模式)
         #[arg(long)]
         columns: Option<String>,
         /// 最多导多少行
         #[arg(long)]
         limit: Option<u64>,
+        /// 导出格式: csv(默认) 或 parquet
+        #[arg(long, default_value = "csv")]
+        format: String,
+        /// 多表 / 批量导出时的文件名前缀
+        #[arg(long, default_value = "p2c_")]
+        prefix: String,
+        /// 导出后重读文件校验, 并在输出文件旁写 manifest
+        #[arg(long)]
+        verify: bool,
+        /// 目录输入时递归查找子目录里的 .pbix
+        #[arg(long)]
+        recursive: bool,
+        /// 不复用解压缓存
+        #[arg(long)]
+        no_cache: bool,
         /// 分隔符: ,(默认) / | / ; / ^
         #[arg(long, default_value = ",")]
         delimiter: String,
@@ -330,12 +352,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        Command::Export {
-            file,
+Command::Export {
+            files,
             table,
+            tables,
             out,
             columns,
             limit,
+            format,
+            prefix,
+            verify,
+            recursive,
+            no_cache,
             delimiter,
             quote,
             eol,
@@ -343,141 +371,26 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             null_text,
             quote_to,
             exclude_hidden,
-        } => {
-            use pbix2csv_core::csv::{CsvOptions, Sanitize};
-            use pbix2csv_core::export::{export_table, ExportOptions};
-
-            let data = pbix2csv_core::xpress9::load_abf(&file, MEMORY_LIMIT)?;
-            let abf = pbix2csv_core::abf::Abf::parse(data.as_slice())?;
-            let entry = abf
-                .find("metadata.sqlitedb")
-                .into_iter()
-                .next()
-                .ok_or("ABF 里没有 metadata.sqlitedb")?;
-            let model =
-                pbix2csv_core::metadata::Model::open(abf.read(data.as_slice(), entry)?)?;
-
-            let tbl = model
-                .tables
-                .iter()
-                .find(|t| t.name == table)
-                .ok_or_else(|| format!("模型里没有表 {table:?}"))?;
-
-            let delimiter_byte = match delimiter.as_str() {
-                "," => b',',
-                "|" => b'|',
-                ";" => b';',
-                "^" => b'^',
-                other => {
-                    return Err(format!("不支持的分隔符 {other:?}, 只能是 , | ; ^").into())
-                }
-            };
-            let quote_all = match quote.as_str() {
-                "all" => true,
-                "minimal" => false,
-                other => {
-                    return Err(format!("不支持的引号策略 {other:?}, 只能是 minimal 或 all").into())
-                }
-            };
-            let crlf = match eol.as_str() {
-                "crlf" => true,
-                "lf" => false,
-                other => return Err(format!("不支持的换行方式 {other:?}, 只能是 crlf 或 lf").into()),
-            };
-            let sanitize = match sanitize.as_str() {
-                "space" => Sanitize::Space,
-                "none" => Sanitize::None,
-                other => {
-                    return Err(format!("不支持的 sanitize {other:?}, 只能是 space 或 none").into())
-                }
-            };
-            let quote_to = match quote_to.as_str() {
-                "" | "none" | "None" | "NONE" => None,
-                text => {
-                    let mut chars = text.chars();
-                    let ch = chars.next().unwrap();
-                    if chars.next().is_some() {
-                        return Err("--quote-to 只能是单个字符, 或 none".into());
-                    }
-                    Some(ch)
-                }
-            };
-
-            let csv_opts = CsvOptions {
-                delimiter: delimiter_byte,
-                quote_all,
-                crlf,
-                sanitize,
-                null_text,
-                quote_to,
-            };
-            let opts = ExportOptions {
-                columns: columns.map(|s| {
-                    s.split(',')
-                        .map(|x| x.trim().to_string())
-                        .filter(|x| !x.is_empty())
-                        .collect()
-                }),
-                limit,
-                include_hidden: !exclude_hidden,
-                cancel: None,
-                csv: csv_opts,
-            };
-
-            let handle = std::fs::File::create(&out)?;
-            let writer = std::io::BufWriter::with_capacity(4 << 20, handle);
-            let mut counter = Counting::new(writer);
-            let bytes_handle = counter.handle();
-
-            let started = Instant::now();
-            let mut last_print = Instant::now();
-            let stats = export_table(
-                &abf,
-                data.as_slice(),
-                tbl,
-                &opts,
-                &mut counter,
-                |event| {
-                    match event {
-                        pbix2csv_core::export::ExportProgress::Preparing {
-                            column,
-                            columns,
-                            name,
-                        } => {
-                            eprintln!("  准备第 {column}/{columns} 列 {name}(读字典)");
-                        }
-                        pbix2csv_core::export::ExportProgress::Writing { rows, segment, .. } => {
-                            if last_print.elapsed().as_millis() >= 1000 {
-                                let secs = started.elapsed().as_secs_f64().max(0.001);
-                                eprintln!(
-                                    "  {rows:>12} 行  段 {segment}   {:>8.0} 行/秒   {:>7.1} MB",
-                                    rows as f64 / secs,
-                                    bytes_handle.get() as f64 / 1024.0 / 1024.0
-                                );
-                                last_print = Instant::now();
-                            }
-                        }
-                    }
-                },
-            )?;
-            counter.flush()?;
-            let total_bytes = bytes_handle.get();
-
-            println!("已导出  {}", out.display());
-            println!("  行数    {}", stats.rows);
-            println!("  体积    {}({} 字节)", human_bytes(total_bytes), total_bytes);
-            println!("  段数    {}", stats.segments);
-            println!("  建流    {:?}(读字典 / idfmeta)", stats.build_elapsed);
-            println!(
-                "  导出    {:?}({:>8.0} 行/秒)",
-                stats.elapsed,
-                stats.rows as f64 / stats.elapsed.as_secs_f64().max(0.001)
-            );
-            if matches!(opts.csv.sanitize, Sanitize::Space) {
-                eprintln!("注意: 已开启 sanitize=space, CR/LF/TAB 被替换为空格, 不是无损导出");
-            }
-            Ok(())
-        }
+        } => run_export(ExportConfig {
+            files,
+            table,
+            tables,
+            out,
+            columns,
+            limit,
+            format,
+            prefix,
+            verify,
+            recursive,
+            no_cache,
+            delimiter,
+            quote,
+            eol,
+            sanitize,
+            null_text,
+            quote_to,
+            exclude_hidden,
+        }),
 
         Command::Col {
             file,
@@ -557,6 +470,838 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             println!("  总耗时    {:?}", started.elapsed());
             Ok(())
         }
+    }
+}
+
+struct ExportConfig {
+    files: Vec<PathBuf>,
+    table: Option<String>,
+    tables: Option<String>,
+    out: PathBuf,
+    columns: Option<String>,
+    limit: Option<u64>,
+    format: String,
+    prefix: String,
+    verify: bool,
+    recursive: bool,
+    no_cache: bool,
+    delimiter: String,
+    quote: String,
+    eol: String,
+    sanitize: String,
+    null_text: String,
+    quote_to: String,
+    exclude_hidden: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Csv,
+    Parquet,
+}
+
+impl OutputFormat {
+    fn parse(text: &str) -> Result<Self, String> {
+        match text.to_ascii_lowercase().as_str() {
+            "csv" => Ok(Self::Csv),
+            "parquet" => Ok(Self::Parquet),
+            other => Err(format!("不支持的导出格式 {other:?}, 只能是 csv 或 parquet")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Parquet => "parquet",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        self.as_str()
+    }
+}
+
+fn run_export(cfg: ExportConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if cfg.table.is_some() == cfg.tables.is_some() {
+        return Err("必须且只能指定 --table 或 --tables 之一".into());
+    }
+    if cfg.table.is_none() && cfg.columns.is_some() {
+        return Err("--columns 只能和 --table 一起使用".into());
+    }
+
+    let format = OutputFormat::parse(&cfg.format)?;
+    let csv_opts = parse_csv_options(&cfg)?;
+    let single = cfg.table.is_some();
+
+    if single && (cfg.files.len() != 1 || !cfg.files[0].is_file()) {
+        return Err("--table 单表模式只能指定一个 .pbix 文件; 多表或批量导出请用 --tables".into());
+    }
+
+    let targets = collect_pbix_files(&cfg.files, cfg.recursive)?;
+    if targets.is_empty() {
+        return Err("没有找到 .pbix 文件".into());
+    }
+    let multi_file = targets.len() > 1;
+
+    if !single {
+        std::fs::create_dir_all(&cfg.out)
+            .map_err(|e| format!("创建输出目录 {} 失败: {e}", cfg.out.display()))?;
+    }
+
+    let cache_dir = cli_cache_dir();
+    let mut used_dirs: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut succeeded = 0usize;
+    let mut total_rows = 0u64;
+    let mut total_bytes = 0u64;
+
+    for pbix in &targets {
+        let (data, model) = match load_pbix(pbix, cfg.no_cache, &cache_dir) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                let msg = format!("{}: {err}", pbix.display());
+                if single {
+                    return Err(msg.into());
+                }
+                eprintln!("失败  {msg}");
+                failures.push(msg);
+                continue;
+            }
+        };
+        let abf = match pbix2csv_core::abf::Abf::parse(data.as_slice()) {
+            Ok(abf) => abf,
+            Err(err) => {
+                let msg = format!("{}: {err}", pbix.display());
+                if single {
+                    return Err(msg.into());
+                }
+                eprintln!("失败  {msg}");
+                failures.push(msg);
+                continue;
+            }
+        };
+        let requested = match resolve_tables(&model, &cfg) {
+            Ok(names) => names,
+            Err(err) => {
+                let msg = format!("{}: {err}", pbix.display());
+                if single {
+                    return Err(msg.into());
+                }
+                eprintln!("失败  {msg}");
+                failures.push(msg);
+                continue;
+            }
+        };
+
+        // 多文件批量导出时每个 pbix 放一个子目录, 避免不同文件里的同名表互相覆盖.
+        let file_dir = if single {
+            None
+        } else if multi_file {
+            let stem = pbix
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("pbix");
+            let base = safe_component(stem);
+            let mut dir_name = base.clone();
+            let mut n = 2;
+            while used_dirs.iter().any(|d| d == &dir_name.to_lowercase()) {
+                dir_name = format!("{base}-{n}");
+                n += 1;
+            }
+            used_dirs.push(dir_name.to_lowercase());
+            let dir = cfg.out.join(&dir_name);
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                let msg = format!("{}: 创建目录 {} 失败: {err}", pbix.display(), dir.display());
+                if single {
+                    return Err(msg.into());
+                }
+                eprintln!("失败  {msg}");
+                failures.push(msg);
+                continue;
+            }
+            Some(dir)
+        } else {
+            Some(cfg.out.clone())
+        };
+
+        let columns_vec: Option<Vec<String>> = cfg.columns.as_ref().map(|text| {
+            text.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        });
+
+        for name in &requested {
+            let Some(table) = model.tables.iter().find(|t| &t.name == name) else {
+                let msg = format!("{}: 模型里没有表 {name:?}", pbix.display());
+                if single {
+                    return Err(msg.into());
+                }
+                eprintln!("失败  {msg}");
+                failures.push(msg);
+                continue;
+            };
+            let out = if let Some(dir) = &file_dir {
+                dir.join(format!(
+                    "{}{}.{}",
+                    safe_prefix(&cfg.prefix),
+                    safe_component(&table.name),
+                    format.extension()
+                ))
+            } else {
+                cfg.out.clone()
+            };
+
+            match export_one_table(
+                pbix,
+                &abf,
+                data.as_slice(),
+                table,
+                &out,
+                format,
+                columns_vec.as_deref(),
+                cfg.limit,
+                !cfg.exclude_hidden,
+                &csv_opts,
+                cfg.verify,
+            ) {
+                Ok((rows, bytes)) => {
+                    succeeded += 1;
+                    total_rows += rows;
+                    total_bytes += bytes;
+                }
+                Err(err) => {
+                    let msg = if multi_file || requested.len() > 1 {
+                        format!("{} · {}: {err}", pbix.display(), table.name)
+                    } else {
+                        format!("{}: {err}", table.name)
+                    };
+                    if single {
+                        return Err(msg.into());
+                    }
+                    eprintln!("失败  {msg}");
+                    failures.push(msg);
+                }
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        if !single {
+            println!(
+                "完成    成功 {succeeded} 张表, 合计 {total_rows} 行, {}",
+                human_bytes(total_bytes)
+            );
+        }
+        Ok(())
+    } else {
+        Err(format!(
+            "{} 项失败, 其余已导出: {}",
+            failures.len(),
+            failures.join("; ")
+        )
+        .into())
+    }
+}
+
+fn load_pbix(
+    pbix: &Path,
+    no_cache: bool,
+    cache_dir: &Path,
+) -> Result<(pbix2csv_core::xpress9::AbfData, pbix2csv_core::metadata::Model), String> {
+    let data = if no_cache {
+        pbix2csv_core::xpress9::load_abf(pbix, MEMORY_LIMIT)
+    } else {
+        pbix2csv_core::xpress9::load_abf_cached(pbix, MEMORY_LIMIT, cache_dir)
+    }
+    .map_err(|e| e.to_string())?;
+
+    let model = {
+        let abf = pbix2csv_core::abf::Abf::parse(data.as_slice()).map_err(|e| e.to_string())?;
+        let entry = abf
+            .find("metadata.sqlitedb")
+            .into_iter()
+            .next()
+            .ok_or_else(|| "ABF 里没有 metadata.sqlitedb".to_string())?;
+        let bytes = abf
+            .read(data.as_slice(), entry)
+            .map_err(|e| e.to_string())?;
+        pbix2csv_core::metadata::Model::open(bytes).map_err(|e| e.to_string())?
+    };
+    Ok((data, model))
+}
+
+fn resolve_tables(
+    model: &pbix2csv_core::metadata::Model,
+    cfg: &ExportConfig,
+) -> Result<Vec<String>, String> {
+    if let Some(name) = &cfg.table {
+        if !model.tables.iter().any(|t| &t.name == name) {
+            return Err(format!("模型里没有表 {name:?}"));
+        }
+        return Ok(vec![name.clone()]);
+    }
+    let spec = cfg.tables.as_deref().unwrap_or("").trim();
+    if spec.eq_ignore_ascii_case("all") {
+        let names: Vec<String> = model
+            .tables
+            .iter()
+            .filter(|t| !t.system)
+            .map(|t| t.name.clone())
+            .collect();
+        if names.is_empty() {
+            return Err("模型里没有可导出的用户表".into());
+        }
+        return Ok(names);
+    }
+    let requested: Vec<String> = spec
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if requested.is_empty() {
+        return Err("--tables 不能为空, 用法: --tables all 或 --tables 表1,表2".into());
+    }
+    let missing: Vec<String> = requested
+        .iter()
+        .filter(|n| !model.tables.iter().any(|t| &t.name == *n))
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("模型里没有表: {}", missing.join(", ")));
+    }
+    let mut unique = Vec::new();
+    for name in requested {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    Ok(unique)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn export_one_table(
+    pbix: &Path,
+    abf: &pbix2csv_core::abf::Abf,
+    data: &[u8],
+    table: &pbix2csv_core::metadata::TableInfo,
+    out: &Path,
+    format: OutputFormat,
+    columns: Option<&[String]>,
+    limit: Option<u64>,
+    include_hidden: bool,
+    csv: &pbix2csv_core::csv::CsvOptions,
+    verify: bool,
+) -> Result<(u64, u64), String> {
+    use pbix2csv_core::csv::Sanitize;
+    use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
+    use pbix2csv_core::parquet_export::export_parquet_table;
+    use pbix2csv_core::verify::{verify_csv_file, verify_parquet_file};
+
+    let columns_owned = columns.map(|cols| cols.to_vec());
+    let manifest_columns: Vec<String> = table
+        .columns
+        .iter()
+        .filter(|col| include_hidden || !col.hidden)
+        .filter(|col| match columns {
+            Some(names) => names.iter().any(|n| n == &col.name),
+            None => true,
+        })
+        .map(|col| col.name.clone())
+        .collect();
+
+    let opts = ExportOptions {
+        columns: columns_owned,
+        limit,
+        include_hidden,
+        cancel: None,
+        csv: csv.clone(),
+    };
+
+    let started = Instant::now();
+    let mut last_print = Instant::now();
+    let mut bytes: u64;
+
+    let stats = match format {
+        OutputFormat::Csv => {
+            let handle = std::fs::File::create(out)
+                .map_err(|e| format!("创建 {} 失败: {e}", out.display()))?;
+            let writer = std::io::BufWriter::with_capacity(4 << 20, handle);
+            let mut counter = Counting::new(writer);
+            let bytes_handle = counter.handle();
+            let mut progress = |event: ExportProgress| {
+                print_export_progress(
+                    &table.name,
+                    event,
+                    started,
+                    &mut last_print,
+                    Some(bytes_handle.get()),
+                );
+            };
+            let stats = export_table(abf, data, table, &opts, &mut counter, &mut progress)
+                .map_err(|e| e.to_string())?;
+            counter
+                .flush()
+                .map_err(|e| format!("写入 {} 失败: {e}", out.display()))?;
+            bytes = bytes_handle.get();
+            stats
+        }
+        OutputFormat::Parquet => {
+            let mut progress = |event: ExportProgress| {
+                print_export_progress(&table.name, event, started, &mut last_print, None);
+            };
+            let stats = export_parquet_table(abf, data, table, &opts, out, &mut progress)
+                .map_err(|e| e.to_string())?;
+            bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+            stats
+        }
+    };
+    let export_elapsed = started.elapsed();
+
+    if verify {
+        if limit.is_none() && stats.rows != table.rows {
+            let _ = std::fs::remove_file(out);
+            return Err(format!(
+                "校验失败: 导出 {} 行, 模型记录 {} 行, 已删除输出文件",
+                stats.rows, table.rows
+            ));
+        }
+
+        let mut last_emit = Instant::now() - Duration::from_millis(500);
+        let mut on_verify_progress = |read: u64, total: u64| {
+            if read >= total || last_emit.elapsed() >= Duration::from_millis(1000) {
+                last_emit = Instant::now();
+                let percent = if total > 0 {
+                    read as f64 * 100.0 / total as f64
+                } else {
+                    100.0
+                };
+                eprintln!(
+                    "  [{}] 校验  {} / {}  {:.0}%",
+                    table.name,
+                    human_bytes(read),
+                    human_bytes(total),
+                    percent
+                );
+            }
+        };
+        let report = match format {
+            OutputFormat::Csv => verify_csv_file(
+                out,
+                csv.delimiter,
+                manifest_columns.len(),
+                stats.rows,
+                &mut on_verify_progress,
+            ),
+            OutputFormat::Parquet => verify_parquet_file(
+                out,
+                manifest_columns.len(),
+                stats.rows,
+                &mut on_verify_progress,
+            ),
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(err) => {
+                let _ = std::fs::remove_file(out);
+                return Err(format!("{err}, 已删除输出文件"));
+            }
+        };
+
+        let manifest_path = manifest_path_for(out);
+        let exported_at = local_timestamp();
+        let text = build_manifest(
+            &exported_at,
+            format,
+            pbix,
+            table,
+            out,
+            &manifest_columns,
+            stats.rows,
+            limit,
+            &report,
+            export_elapsed.as_millis() as u64,
+            csv,
+        );
+        std::fs::write(&manifest_path, text)
+            .map_err(|e| format!("校验通过, 但写 manifest 失败: {e}"))?;
+        bytes = report.bytes;
+        println!("  校验    通过  sha256 {}", report.sha256);
+        println!("  校验文件  {}", manifest_path.display());
+    } else {
+        println!("  校验    未开启(--verify)");
+    }
+
+    println!("已导出  {}", out.display());
+    println!("  表      {}", table.name);
+    println!("  格式    {}", format.as_str());
+    println!("  行数    {}", stats.rows);
+    println!("  体积    {}({} 字节)", human_bytes(bytes), bytes);
+    println!("  段数    {}", stats.segments);
+    println!("  建流    {:?}(读字典 / idfmeta)", stats.build_elapsed);
+    println!(
+        "  导出    {:?}({:>8.0} 行/秒)",
+        export_elapsed,
+        stats.rows as f64 / export_elapsed.as_secs_f64().max(0.001)
+    );
+    if format == OutputFormat::Csv && matches!(csv.sanitize, Sanitize::Space) {
+        eprintln!("注意: 已开启 sanitize=space, CR/LF/TAB 被替换为空格, 不是无损导出");
+    }
+    Ok((stats.rows, bytes))
+}
+
+fn print_export_progress(
+    table: &str,
+    event: pbix2csv_core::export::ExportProgress,
+    started: Instant,
+    last_print: &mut Instant,
+    bytes: Option<u64>,
+) {
+    match event {
+        pbix2csv_core::export::ExportProgress::Preparing {
+            column,
+            columns,
+            name,
+        } => {
+            eprintln!("  [{table}] 准备第 {column}/{columns} 列 {name}(读字典)");
+        }
+        pbix2csv_core::export::ExportProgress::Writing { rows, segment, .. } => {
+            if last_print.elapsed() >= Duration::from_millis(1000) {
+                let secs = started.elapsed().as_secs_f64().max(0.001);
+                let size = bytes
+                    .map(|b| format!("   {:>7.1} MB", b as f64 / 1024.0 / 1024.0))
+                    .unwrap_or_default();
+                eprintln!(
+                    "  [{table}] {rows:>12} 行  段 {segment}   {:>8.0} 行/秒{size}",
+                    rows as f64 / secs
+                );
+                *last_print = Instant::now();
+            }
+        }
+    }
+}
+
+fn parse_csv_options(cfg: &ExportConfig) -> Result<pbix2csv_core::csv::CsvOptions, String> {
+    use pbix2csv_core::csv::{CsvOptions, Sanitize};
+    let delimiter = match cfg.delimiter.as_str() {
+        "," => b',',
+        "|" => b'|',
+        ";" => b';',
+        "^" => b'^',
+        other => return Err(format!("不支持的分隔符 {other:?}, 只能是 , | ; ^")),
+    };
+    let quote_all = match cfg.quote.as_str() {
+        "all" => true,
+        "minimal" => false,
+        other => return Err(format!("不支持的引号策略 {other:?}, 只能是 minimal 或 all")),
+    };
+    let crlf = match cfg.eol.as_str() {
+        "crlf" => true,
+        "lf" => false,
+        other => return Err(format!("不支持的换行方式 {other:?}, 只能是 crlf 或 lf")),
+    };
+    let sanitize = match cfg.sanitize.as_str() {
+        "space" => Sanitize::Space,
+        "none" => Sanitize::None,
+        other => return Err(format!("不支持的 sanitize {other:?}, 只能是 space 或 none")),
+    };
+    let quote_to = match cfg.quote_to.as_str() {
+        "" | "none" | "None" | "NONE" => None,
+        text => {
+            let mut chars = text.chars();
+            let ch = chars.next().unwrap();
+            if chars.next().is_some() {
+                return Err("--quote-to 只能是单个字符, 或 none".into());
+            }
+            Some(ch)
+        }
+    };
+    Ok(CsvOptions {
+        delimiter,
+        quote_all,
+        crlf,
+        sanitize,
+        null_text: cfg.null_text.clone(),
+        quote_to,
+    })
+}
+
+fn collect_pbix_files(inputs: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for path in inputs {
+        let meta = std::fs::metadata(path)
+            .map_err(|e| format!("找不到 {}: {e}", path.display()))?;
+        if meta.is_dir() {
+            collect_pbix_dir(path, recursive, &mut out)?;
+        } else {
+            let is_pbix = path
+                .extension()
+                .map(|ext| ext.eq_ignore_ascii_case("pbix"))
+                .unwrap_or(false);
+            if !is_pbix {
+                return Err(format!("不是 .pbix 文件: {}", path.display()));
+            }
+            out.push(path.clone());
+        }
+    }
+    Ok(out)
+}
+
+fn collect_pbix_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("读取目录 {} 失败: {e}", dir.display()))?;
+    let mut items: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    items.sort();
+    for path in items {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            if recursive {
+                collect_pbix_dir(&path, true, out)?;
+            }
+        } else if path
+            .extension()
+            .map(|ext| ext.eq_ignore_ascii_case("pbix"))
+            .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn safe_component(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.').to_string();
+    if trimmed.is_empty() {
+        "table".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn safe_prefix(prefix: &str) -> String {
+    let cleaned: String = prefix
+        .chars()
+        .filter(|ch| {
+            !matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                && !ch.is_control()
+        })
+        .collect();
+    if cleaned.trim().is_empty() {
+        "p2c_".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn manifest_path_for(out: &Path) -> PathBuf {
+    let stem = out
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "export".to_string());
+    out.with_file_name(format!("{stem}.manifest.json"))
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_u64(value: Option<u64>) -> String {
+    match value {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_manifest(
+    exported_at: &str,
+    format: OutputFormat,
+    pbix: &Path,
+    table: &pbix2csv_core::metadata::TableInfo,
+    out: &Path,
+    columns: &[String],
+    rows: u64,
+    limit: Option<u64>,
+    report: &pbix2csv_core::verify::VerifyReport,
+    elapsed_ms: u64,
+    csv: &pbix2csv_core::csv::CsvOptions,
+) -> String {
+    use pbix2csv_core::csv::Sanitize;
+    let columns_json = columns
+        .iter()
+        .map(|name| json_string(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut text = String::new();
+    text.push_str("{\n");
+    text.push_str(&format!("  \"tool\": {},\n", json_string("pbix2csv")));
+    text.push_str(&format!(
+        "  \"version\": {},\n",
+        json_string(env!("CARGO_PKG_VERSION"))
+    ));
+    text.push_str(&format!(
+        "  \"exported_at\": {},\n",
+        json_string(exported_at)
+    ));
+    text.push_str("  \"verified\": true,\n");
+    text.push_str(&format!(
+        "  \"format\": {},\n",
+        json_string(format.as_str())
+    ));
+    text.push_str(&format!(
+        "  \"source_pbix\": {},\n",
+        json_string(&pbix.display().to_string())
+    ));
+    text.push_str(&format!("  \"table\": {},\n", json_string(&table.name)));
+    text.push_str(&format!(
+        "  \"output\": {},\n",
+        json_string(&out.display().to_string())
+    ));
+    text.push_str(&format!("  \"columns\": [{columns_json}],\n"));
+    text.push_str(&format!("  \"column_count\": {},\n", columns.len()));
+    text.push_str(&format!("  \"rows\": {rows},\n"));
+    text.push_str(&format!("  \"table_rows\": {},\n", table.rows));
+    text.push_str(&format!("  \"limit\": {},\n", json_opt_u64(limit)));
+    text.push_str(&format!("  \"bytes\": {},\n", report.bytes));
+    text.push_str(&format!("  \"sha256\": {},\n", json_string(&report.sha256)));
+    text.push_str(&format!("  \"elapsed_ms\": {elapsed_ms},\n"));
+    text.push_str("  \"verify\": {\n");
+    text.push_str(&format!("    \"rows\": {},\n", report.rows));
+    text.push_str(&format!("    \"columns\": {},\n", report.columns));
+    text.push_str(&format!(
+        "    \"sha256\": {}\n",
+        json_string(&report.sha256)
+    ));
+    if format == OutputFormat::Csv {
+        text.push_str("  },\n");
+        text.push_str("  \"csv_options\": {\n");
+        text.push_str(&format!(
+            "    \"delimiter\": {},\n",
+            json_string(&(csv.delimiter as char).to_string())
+        ));
+        text.push_str(&format!("    \"quote_all\": {},\n", csv.quote_all));
+        text.push_str(&format!(
+            "    \"quote_to\": {},\n",
+            match csv.quote_to {
+                Some(ch) => json_string(&ch.to_string()),
+                None => "null".to_string(),
+            }
+        ));
+        text.push_str(&format!("    \"crlf\": {},\n", csv.crlf));
+        text.push_str(&format!(
+            "    \"sanitize\": {},\n",
+            json_string(match csv.sanitize {
+                Sanitize::None => "none",
+                Sanitize::Space => "space",
+            })
+        ));
+        text.push_str(&format!(
+            "    \"null_text\": {}\n",
+            json_string(&csv.null_text)
+        ));
+        text.push_str("  }\n");
+    } else {
+        text.push_str("  }\n");
+    }
+    text.push_str("}\n");
+    text
+}
+
+fn cli_cache_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("cache")))
+        .unwrap_or_else(|| PathBuf::from("cache"))
+}
+
+/// 本地时间, 形如 `2026-12-16 21:30:05`, 写进 manifest 的 exported_at.
+fn local_timestamp() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTime);
+        }
+        let mut t = SystemTime {
+            year: 0,
+            month: 0,
+            day_of_week: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        // SAFETY: GetLocalTime 只写一个调用方提供的 SYSTEMTIME, 没有别的副作用.
+        unsafe { GetLocalTime(&mut t) };
+        return format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+            t.year, t.month, t.day, t.hour, t.minute, t.second
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let days = (secs / 86_400) as i64;
+        let rem = secs % 86_400;
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = if m <= 2 { y + 1 } else { y };
+        format!(
+            "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
     }
 }
 

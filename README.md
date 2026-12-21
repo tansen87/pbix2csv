@@ -26,11 +26,15 @@ DaxStudio 的整模型导出按 `TOPNSKIP` 1 万行一批反复扫表, 且逐单
 ```sh
 # CLI
 cargo run -p pbix2csv-cli -- list  testdata\small.pbix
-cargo run -p pbix2csv-cli -- export testdata\small.pbix --table GL_TEST -o out.csv
+cargo run -p pbix2csv-cli -- export testdata\small.pbix --table GL_TEST -o out.csv --verify
+cargo run -p pbix2csv-cli -- export testdata\small.pbix --tables all -o out --format parquet --verify
+cargo run -p pbix2csv-cli -- export testdata\small.pbix testdata\s6_types.pbix --tables all -o out --verify
 
 # 桌面端(建议 release, debug 下字典解码慢一两个数量级)
 cargo run --release -p pbix2csv-gui
 ```
+
+CLI 的 `--verify` 会重读输出校验行数/列数/sha256，并在输出文件旁写 `<文件名>.manifest.json`；多表或批量导出时 `-o` 是输出目录，多个 pbix 会各自放进 `<pbix 文件名>/` 子目录。解压缓存与 GUI 共用软件同目录的 `cache`，可用 `--no-cache` 关闭。
 
 ## 现状
 
