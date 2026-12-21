@@ -4,7 +4,7 @@ members = ["crates/core", "crates/cli", "crates/xpress9", "crates/xmhuffman", "c
 default-members = ["crates/core", "crates/cli"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
