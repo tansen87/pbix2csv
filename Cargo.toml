@@ -22,3 +22,12 @@ clap = { version = "4", features = ["derive"] }
 arrow-array = { version = "60.2.0", default-features = false }
 arrow-schema = { version = "60.2.0", default-features = false }
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "snap"] }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true

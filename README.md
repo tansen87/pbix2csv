@@ -17,11 +17,11 @@ DaxStudio 的整模型导出按 `TOPNSKIP` 1 万行一批反复扫表, 且逐单
 
 - **core**: 解析与 CSV 写出, 纯逻辑, 不依赖 UI.
 - **cli**: 脚本化、批量跑.
-- **gui**: `gpui-kit` 桌面应用(选 pbix → 勾表 → 导出), 一次可以导出多张表, 文件写在 pbix 同目录的 `p2c_表名.csv`, 同名旧文件会被覆盖.
+- **gui**: `CPUI` 桌面应用(选 pbix → 勾表 → 导出), 一次可以导出多张表, 文件写在 pbix 同目录的 `p2c_表名.csv`, 同名旧文件会被覆盖. 纯 CPU 渲染, 不依赖 GPU / 显卡驱动 / WebView2.
 
 ## 怎么跑
 
-需要 **Rust 1.100 以上的 stable**(gpui 0.3 用了 `mem::DropGuard` 等较新的 std API, 旧工具链会 E0658). 仓库根的 `rust-toolchain.toml` 已经钉住 `stable`.
+需要 **Rust 1.100 以上的 stable**. 仓库根的 `rust-toolchain.toml` 已经钉住 `stable`.
 
 ```sh
 # CLI

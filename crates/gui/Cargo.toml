@@ -3,27 +3,19 @@ name = "pbix2csv-gui"
 version = "0.1.4"
 edition = "2024"
 license = "MIT"
-description = "pbix2csv 桌面端(gpui-kit)"
+description = "pbix2csv 桌面端(CPUI)"
 
 [dependencies]
 pbix2csv-core = { path = "../core" }
-gpui-kit = "1.0"
+cpui = "0.4.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# 只用来把 docs/p2c_icon.png 解成窗口图标; 版本跟 gpui 内部那份对齐, 免得类型对不上
-image = { version = "0.25", default-features = false, features = ["png"] }
 
-# exe 自己的图标(资源管理器里那个)靠 build.rs 写进资源段
 [build-dependencies]
 embed-resource = "3"
 
-# 去掉 DWM 给窗口描的那圈强调色细线, 详见 src/window_fix.rs
+[dev-dependencies]
+png = "0.17"
+
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dwm",
-    "Win32_Graphics_Gdi",
-    "Win32_System_SystemInformation",
-    "Win32_UI_WindowsAndMessaging",
-] }
+windows = { version = "0.62", features = ["Win32_System_SystemInformation"] }
