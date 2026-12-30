@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use pbix2csv_core::abf::Abf;
 use pbix2csv_core::csv::{CsvOptions, Sanitize};
-use pbix2csv_core::export::{export_table, ExportOptions, ExportProgress};
+use pbix2csv_core::export::{export_table, preview_table, ExportOptions, ExportProgress};
 use pbix2csv_core::metadata::Model;
 use pbix2csv_core::parquet_export::export_parquet_table;
 use pbix2csv_core::verify::{verify_csv_file, verify_parquet_file};
@@ -75,6 +75,14 @@ pub struct ExportSummary {
 
 pub enum Command {
     Open(PathBuf),
+    /// 读取某张表前 `limit` 行的预览; `seq` 用来丢弃过期的结果.
+    Preview {
+        seq: u64,
+        table: String,
+        columns: Vec<String>,
+        limit: usize,
+        cancel: Arc<AtomicBool>,
+    },
     Export {
         table: String,
         columns: Vec<String>,
@@ -90,7 +98,25 @@ pub enum Command {
 }
 
 pub enum Event {
-    Opened(Vec<TableView>),
+    Opened(PathBuf, Vec<TableView>),
+    /// 预览建流阶段: 准备第 `column` 列(共 `columns` 列)
+    PreviewPreparing {
+        seq: u64,
+        column: usize,
+        columns: usize,
+        name: String,
+    },
+    /// 预览读取完成: 列名、前 N 行、表总行数
+    PreviewReady {
+        seq: u64,
+        columns: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+        total_rows: u64,
+    },
+    PreviewFailed {
+        seq: u64,
+        message: String,
+    },
     /// 建流阶段: 准备第 `column` 列(共 `columns` 列)
     Preparing {
         column: usize,
@@ -218,7 +244,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
                     })
                     .collect::<Vec<_>>();
                 *loaded = Some(state);
-                let _ = events.send(Event::Opened(tables));
+                let _ = events.send(Event::Opened(path, tables));
             }
             Err(message) => {
                 *loaded = None;
@@ -228,6 +254,84 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
                 });
             }
         },
+
+        Command::Preview {
+            seq,
+            table,
+            columns,
+            limit,
+            cancel,
+        } => {
+            let Some(state) = loaded.as_ref() else {
+                let _ = events.send(Event::PreviewFailed {
+                    seq,
+                    message: "模型还没加载好".into(),
+                });
+                return;
+            };
+            let abf = match Abf::parse(state.data.as_slice()) {
+                Ok(abf) => abf,
+                Err(e) => {
+                    let _ = events.send(Event::PreviewFailed {
+                        seq,
+                        message: e.to_string(),
+                    });
+                    return;
+                }
+            };
+            let Some(target) = state.model.tables.iter().find(|t| t.name == table) else {
+                let _ = events.send(Event::PreviewFailed {
+                    seq,
+                    message: format!("模型里没有表 {table:?}"),
+                });
+                return;
+            };
+            let mut progress = |event: ExportProgress| {
+                if let ExportProgress::Preparing {
+                    column,
+                    columns,
+                    name,
+                } = event
+                {
+                    let _ = events.send(Event::PreviewPreparing {
+                        seq,
+                        column,
+                        columns,
+                        name,
+                    });
+                }
+            };
+            match preview_table(
+                &abf,
+                state.data.as_slice(),
+                target,
+                &columns,
+                limit,
+                Some(&cancel),
+                &mut progress,
+            ) {
+                Ok(data) => {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = events.send(Event::PreviewReady {
+                        seq,
+                        columns: data.columns,
+                        rows: data.rows,
+                        total_rows: data.total_rows,
+                    });
+                }
+                Err(e) => {
+                    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let _ = events.send(Event::PreviewFailed {
+                        seq,
+                        message: e.to_string(),
+                    });
+                }
+            }
+        }
 
         Command::Export {
             table,

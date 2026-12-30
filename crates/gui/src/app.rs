@@ -46,6 +46,25 @@ impl SettingsNav {
     }
 }
 
+/// 右侧卡片当前页签: 列清单 / 数据预览.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RightTab {
+    #[default]
+    Columns,
+    Preview,
+}
+
+/// 预览固定只读前 100 行.
+pub(crate) const PREVIEW_ROWS: usize = 100;
+
+/// 一次预览请求对应的条件; 任一变化都重新读取.
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewKey {
+    file_ix: usize,
+    table_ix: usize,
+    columns: Vec<String>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -779,6 +798,22 @@ pub struct AppState {
     /// 设置弹窗左栏当前选中的分类
     pub(crate) settings_nav: SettingsNav,
     pub(crate) stopwatch: Stopwatch,
+    /// 右侧卡片当前页签
+    pub(crate) right_tab: RightTab,
+    pub(crate) preview_rows: Vec<Vec<Option<String>>>,
+    pub(crate) preview_columns: Vec<String>,
+    pub(crate) preview_total: u64,
+    pub(crate) preview_loading: bool,
+    /// 预览建流阶段: 第几列(共几列)、列名
+    pub(crate) preview_preparing: Option<(usize, usize, String)>,
+    pub(crate) preview_error: Option<String>,
+    /// 当前预览请求的条件; None 表示还没请求或需要重读
+    preview_key: Option<PreviewKey>,
+    /// 每次预览请求递增, 用来丢弃过期结果
+    preview_seq: u64,
+    preview_cancel: Arc<AtomicBool>,
+    /// 预览需要切到另一个文件时, 等 Opened 回来再发 Preview 命令
+    preview_wait_open: Option<(PreviewKey, u64, PathBuf)>,
     update_rx: Option<Receiver<Result<Option<Release>, String>>>,
     install_rx: Option<Receiver<Result<PathBuf, String>>>,
     download_track: Option<Arc<DownloadTrack>>,
@@ -837,6 +872,17 @@ impl AppState {
             settings_open: false,
             settings_nav: SettingsNav::Appearance,
             stopwatch: Stopwatch::new(),
+            right_tab: RightTab::Columns,
+            preview_rows: Vec::new(),
+            preview_columns: Vec::new(),
+            preview_total: 0,
+            preview_loading: false,
+            preview_preparing: None,
+            preview_error: None,
+            preview_key: None,
+            preview_seq: 0,
+            preview_cancel: Arc::new(AtomicBool::new(false)),
+            preview_wait_open: None,
             update_rx: None,
             install_rx: None,
             download_track: None,
@@ -1293,6 +1339,8 @@ impl AppState {
         self.notice = None;
         self.cancel = Arc::new(AtomicBool::new(false));
         self.cancel_requested = false;
+        self.reset_preview();
+        self.right_tab = RightTab::Columns;
         self.stage = Stage::Loading;
         self.toast_open = multi;
         self.stopwatch.start(if multi { "耗时" } else { "解析" });
@@ -1412,6 +1460,124 @@ impl AppState {
             self.file = Some(item.path.clone());
         }
         self.column_filter.clear();
+    }
+
+    /// 切换右侧页签; 离开预览时若还在读取就取消, 已读到的结果保留.
+    pub(crate) fn set_right_tab(&mut self, tab: RightTab) {
+        if self.right_tab == tab {
+            return;
+        }
+        self.right_tab = tab;
+        if tab == RightTab::Columns && self.preview_loading {
+            self.cancel_preview_loading();
+        }
+    }
+
+    /// 重新读取当前表的预览.
+    pub(crate) fn refresh_preview(&mut self) {
+        self.cancel_preview_loading();
+        self.preview_error = None;
+        self.preview_rows.clear();
+        self.preview_columns.clear();
+        self.preview_total = 0;
+    }
+
+    /// 取消正在进行的预览读取, 但不清掉已经显示的数据.
+    fn cancel_preview_loading(&mut self) {
+        self.preview_cancel.store(true, Ordering::Relaxed);
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        self.preview_cancel = Arc::new(AtomicBool::new(false));
+        self.preview_loading = false;
+        self.preview_preparing = None;
+        self.preview_key = None;
+        self.polling = self.stage == Stage::Exporting
+            || self.stage == Stage::Loading
+            || self.export_wait_open.is_some()
+            || self.preview_wait_open.is_some();
+    }
+
+    fn reset_preview(&mut self) {
+        self.cancel_preview_loading();
+        self.preview_error = None;
+        self.preview_rows.clear();
+        self.preview_columns.clear();
+        self.preview_total = 0;
+        self.preview_wait_open = None;
+    }
+
+    fn desired_preview_key(&self) -> Option<PreviewKey> {
+        let table_ix = self.selected?;
+        let item = self.files.get(self.active)?;
+        item.tables.get(table_ix)?;
+        let columns = self.columns_of_at(self.active, table_ix);
+        if columns.is_empty() {
+            return None;
+        }
+        Some(PreviewKey {
+            file_ix: self.active,
+            table_ix,
+            columns,
+        })
+    }
+
+    /// 每帧在预览页签里调用: 条件变了就重新请求一次.
+    pub(crate) fn ensure_preview(&mut self) {
+        if self.right_tab != RightTab::Preview {
+            return;
+        }
+        if self.stage != Stage::Ready && self.stage != Stage::Done {
+            return;
+        }
+        let desired = self.desired_preview_key();
+        if desired == self.preview_key {
+            return;
+        }
+        self.preview_cancel.store(true, Ordering::Relaxed);
+        self.preview_seq = self.preview_seq.wrapping_add(1);
+        let seq = self.preview_seq;
+        self.preview_cancel = Arc::new(AtomicBool::new(false));
+        self.preview_rows.clear();
+        self.preview_columns.clear();
+        self.preview_total = 0;
+        self.preview_error = None;
+        self.preview_preparing = None;
+        self.preview_key = desired.clone();
+        let Some(key) = desired else {
+            self.preview_loading = false;
+            return;
+        };
+        self.preview_loading = true;
+        if self.worker_loaded != Some(key.file_ix) {
+            let Some(path) = self.files.get(key.file_ix).map(|f| f.path.clone()) else {
+                self.preview_loading = false;
+                return;
+            };
+            self.preview_wait_open = Some((key, seq, path.clone()));
+            self.worker.send(Command::Open(path));
+            self.polling = true;
+            return;
+        }
+        self.send_preview_command(seq, key);
+    }
+
+    fn send_preview_command(&mut self, seq: u64, key: PreviewKey) {
+        let Some(item) = self.files.get(key.file_ix) else {
+            self.preview_loading = false;
+            return;
+        };
+        let Some(table) = item.tables.get(key.table_ix) else {
+            self.preview_loading = false;
+            return;
+        };
+        self.worker.send(Command::Preview {
+            seq,
+            table: table.name.clone(),
+            columns: key.columns.clone(),
+            limit: PREVIEW_ROWS,
+            cancel: self.preview_cancel.clone(),
+        });
+        self.preview_loading = true;
+        self.polling = true;
     }
 
     /// 指定文件里这张表要导出的列名; 空的说明一列都没勾.
@@ -1549,6 +1715,13 @@ impl AppState {
             }
         };
         self.export_limit = row_limit;
+        if self.preview_loading {
+            self.cancel_preview_loading();
+        }
+        // 预览正在切到别的文件时, worker 里装的不一定是当前导出文件, 让导出重新 Open 一次
+        if self.preview_wait_open.is_some() {
+            self.worker_loaded = None;
+        }
         self.export_format = ExportFormat::from_setting(&self.settings.export_format);
         self.batch_format = self.export_format;
         self.settings.save();
@@ -1772,10 +1945,20 @@ impl AppState {
         let events = self.worker.drain();
         if events.is_empty() {
             if self.polling && self.worker.is_finished() {
-                self.on_events(vec![Event::Failed {
-                    stage: "导出",
-                    message: "后台线程已退出, 没有返回结果".into(),
-                }]);
+                if self.stage == Stage::Exporting
+                    || self.stage == Stage::Loading
+                    || self.export_wait_open.is_some()
+                {
+                    self.on_events(vec![Event::Failed {
+                        stage: "导出",
+                        message: "后台线程已退出, 没有返回结果".into(),
+                    }]);
+                } else if self.preview_loading {
+                    self.preview_loading = false;
+                    self.preview_preparing = None;
+                    self.preview_error = Some("后台线程已退出, 没有返回结果".into());
+                    self.polling = false;
+                }
             }
             return;
         }
@@ -1787,24 +1970,41 @@ impl AppState {
 
         for event in events {
             match event {
-                Event::Opened(tables) => {
-                    if let Some(file_ix) = self.export_wait_open.take() {
-                        // 导出途中为切文件而打开模型
-                        self.worker_loaded = Some(file_ix);
-                        if self.cancel_requested {
-                            self.queue.clear();
-                            self.queue_pos = 0;
-                            self.current_table = None;
-                            self.stage = Stage::Ready;
-                            self.error = None;
-                            self.notice = Some("已取消, 未完成的文件已删除".into());
-                            self.toast_open = true;
-                            finished = true;
-                        } else if !self.export_current() {
-                            finished = true;
+                Event::Opened(path, tables) => {
+                    // 1) 导出途中为切文件而打开模型
+                    if let Some(file_ix) = self.export_wait_open {
+                        let expected = self.files.get(file_ix).map(|f| f.path.as_path());
+                        if expected == Some(path.as_path()) {
+                            self.export_wait_open = None;
+                            self.worker_loaded = Some(file_ix);
+                            if self.cancel_requested {
+                                self.queue.clear();
+                                self.queue_pos = 0;
+                                self.current_table = None;
+                                self.stage = Stage::Ready;
+                                self.error = None;
+                                self.notice = Some("已取消, 未完成的文件已删除".into());
+                                self.toast_open = true;
+                                finished = true;
+                            } else if !self.export_current() {
+                                finished = true;
+                            }
+                            continue;
                         }
-                    } else if self.cancel_requested {
-                        // 批量读取模型时点了取消
+                    }
+                    // 2) 预览需要切到另一个文件; 早先过期的 Opened 也在这里吃掉, 不能落到批量读取
+                    if let Some((key, seq, wait_path)) = self.preview_wait_open.clone() {
+                        if wait_path == path {
+                            self.preview_wait_open = None;
+                            self.worker_loaded = Some(key.file_ix);
+                            if self.preview_seq == seq && self.preview_key.as_ref() == Some(&key) {
+                                self.send_preview_command(seq, key);
+                            }
+                        }
+                        continue;
+                    }
+                    // 3) 批量读取模型
+                    if self.cancel_requested {
                         self.files.clear();
                         self.worker_loaded = None;
                         self.pending_pos = self.pending_files.len();
@@ -1815,19 +2015,55 @@ impl AppState {
                         self.notice = Some("已取消读取".into());
                         self.toast_open = true;
                         finished = true;
+                        continue;
+                    }
+                    if self.file.as_ref() != Some(&path) {
+                        continue;
+                    }
+                    let idx = self.files.len();
+                    self.record_recent(&path);
+                    self.files.push(new_loaded_file(path, tables));
+                    self.worker_loaded = Some(idx);
+                    self.pending_pos += 1;
+                    if self.pending_pos < self.pending_files.len() {
+                        self.load_next_pending();
                     } else {
-                        let path = self.file.clone().unwrap_or_default();
-                        let idx = self.files.len();
-                        self.record_recent(&path);
-                        self.files.push(new_loaded_file(path, tables));
-                        self.worker_loaded = Some(idx);
-                        self.pending_pos += 1;
-                        if self.pending_pos < self.pending_files.len() {
-                            self.load_next_pending();
-                        } else {
-                            self.finish_meta_loading();
-                            finished = true;
-                        }
+                        self.finish_meta_loading();
+                        finished = true;
+                    }
+                }
+                Event::PreviewPreparing {
+                    seq,
+                    column,
+                    columns,
+                    name,
+                } => {
+                    if seq == self.preview_seq {
+                        self.preview_preparing = Some((column, columns, name));
+                    }
+                }
+                Event::PreviewReady {
+                    seq,
+                    columns,
+                    rows,
+                    total_rows,
+                } => {
+                    if seq == self.preview_seq {
+                        self.preview_loading = false;
+                        self.preview_preparing = None;
+                        self.preview_error = None;
+                        self.preview_columns = columns;
+                        self.preview_rows = rows;
+                        self.preview_total = total_rows;
+                    }
+                }
+                Event::PreviewFailed { seq, message } => {
+                    if seq == self.preview_seq {
+                        self.preview_loading = false;
+                        self.preview_preparing = None;
+                        self.preview_error = Some(message);
+                        self.preview_rows.clear();
+                        self.preview_columns.clear();
                     }
                 }
                 Event::Preparing {
@@ -1899,6 +2135,20 @@ impl AppState {
                     }
                 }
                 Event::Failed { stage, message } => {
+                    if self.preview_wait_open.is_some()
+                        && self.stage != Stage::Exporting
+                        && !self.cancel_requested
+                    {
+                        if let Some((key, seq, _)) = self.preview_wait_open.take() {
+                            self.worker_loaded = None;
+                            if seq == self.preview_seq && self.preview_key.as_ref() == Some(&key) {
+                                self.preview_loading = false;
+                                self.preview_preparing = None;
+                                self.preview_error = Some(message);
+                            }
+                        }
+                        continue;
+                    }
                     self.verify_progress = None;
                     self.preparing = None;
                     if self.stage == Stage::Exporting || self.export_wait_open.is_some() {
@@ -1942,6 +2192,12 @@ impl AppState {
             self.cancel_requested = false;
             self.stopwatch.stop();
         }
+        let busy = self.stage == Stage::Exporting
+            || self.stage == Stage::Loading
+            || self.preview_loading
+            || self.preview_wait_open.is_some()
+            || self.export_wait_open.is_some();
+        self.polling = busy;
     }
 
     pub(crate) fn percent(&self) -> f32 {

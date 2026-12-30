@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use cpui::{Align, Color, IconName, Side, Style, Ui, Widget};
 
-use crate::app::{format_uptime, AppState, Stage};
+use crate::app::{count, format_uptime, AppState, RightTab, Stage, PREVIEW_ROWS};
 use crate::theme::popover;
 
 pub(crate) struct ColumnRow {
@@ -955,6 +955,71 @@ fn table_row(ui: &mut Ui<'_>, app: &mut AppState, fi: usize, ti: usize) {
 }
 
 fn column_pane(ui: &mut Ui<'_>, app: &mut AppState) {
+    if app.right_tab == RightTab::Preview {
+        preview_pane(ui, app);
+    } else {
+        columns_pane(ui, app);
+    }
+}
+
+/// 右侧卡片顶部的「列 / 预览」分段页签.
+fn right_tabs(ui: &mut Ui<'_>, app: &mut AppState) {
+    let t = ui.theme();
+    ui.container(
+        Style::row()
+            .rounded(8.0)
+            .bg(t.muted)
+            .p(2.0)
+            .gap(2.0),
+    )
+    .children(|ui| {
+        for (tab, label, key) in [
+            (RightTab::Columns, "列", "p2c-tab-columns"),
+            (RightTab::Preview, "预览", "p2c-tab-preview"),
+        ] {
+            let active = app.right_tab == tab;
+            let hovered = ui.local(key, || false);
+            let (_, resp) = ui
+                .container(
+                    Style::row()
+                        .h(24.0)
+                        .px(12.0)
+                        .items_center()
+                        .rounded(6.0)
+                        .border(1.0, if active { t.border } else { transparent() })
+                        .bg(if active {
+                            popover(&t)
+                        } else if hovered {
+                            t.muted
+                        } else {
+                            transparent()
+                        }),
+                )
+                .children_with_response(|ui| {
+                    if active {
+                        ui.text(label)
+                            .text_size(13.0)
+                            .font_medium()
+                            .text_color(t.foreground);
+                    } else {
+                        ui.text(label)
+                            .text_size(13.0)
+                            .text_color(t.muted_foreground);
+                    }
+                });
+            if resp.hovered() != hovered {
+                ui.local_mut(key, || false, |value| *value = resp.hovered());
+                ui.request_repaint_after(Duration::from_millis(16));
+            }
+            if resp.clicked() && !active {
+                app.set_right_tab(tab);
+                ui.request_repaint();
+            }
+        }
+    });
+}
+
+fn columns_pane(ui: &mut Ui<'_>, app: &mut AppState) {
     let t = ui.theme();
     let table_ix = app.selected;
     let visible_all = table_ix
@@ -992,9 +1057,10 @@ fn column_pane(ui: &mut Ui<'_>, app: &mut AppState) {
             .h(40.0)
             .items_center()
             .gap(8.0)
-            .px(24.0),
+            .px(16.0),
     )
     .children(|ui| {
+        right_tabs(ui, app);
         if toggle_box(ui, all_cols, some_cols, !can_toggle) {
             app.select_all_columns(!all_cols);
         }
@@ -1082,9 +1148,9 @@ fn column_pane(ui: &mut Ui<'_>, app: &mut AppState) {
                                         .h(32.0)
                                         .items_center()
                                         .gap(12.0)
-                                        // 与表头「列」行的左右 24px 内边距对齐, 悬停底色内缩 8px.
+                                        // 与表头「列」行的左右 16px 内边距对齐, 悬停底色内缩 8px.
                                         .mx(8.0)
-                                        .pl(16.0)
+                                        .pl(8.0)
                                         .pr(16.0)
                                         .rounded(8.0)
                                         .bg(if hovered { t.muted } else { transparent() }),
@@ -1118,6 +1184,430 @@ fn column_pane(ui: &mut Ui<'_>, app: &mut AppState) {
                     }
                 });
         });
+}
+
+/// 预览页签: 工具栏 + 只读数据网格 / 加载 / 空 / 失败状态.
+fn preview_pane(ui: &mut Ui<'_>, app: &mut AppState) {
+    let t = ui.theme();
+    app.ensure_preview();
+
+    let table_ix = app.selected;
+    let table = table_ix.and_then(|ix| {
+        app.files
+            .get(app.active)
+            .and_then(|f| f.tables.get(ix))
+    });
+    let table_name = table.map(|tb| tb.name.clone()).unwrap_or_default();
+    let total_rows = table.map(|tb| tb.rows).unwrap_or(0);
+    let picked = app.selected_column_count();
+    let visible_total = table_ix
+        .map(|ix| app.visible_columns(ix).len())
+        .unwrap_or(0);
+
+    ui.container(
+        Style::row()
+            .w_fill()
+            .h(40.0)
+            .items_center()
+            .gap(10.0)
+            .px(16.0),
+    )
+    .children(|ui| {
+        right_tabs(ui, app);
+        if table_ix.is_some() {
+            ui.text(table_name.clone())
+                .text_size(13.0)
+                .font_medium()
+                .text_color(t.foreground);
+            ui.container(
+                Style::row()
+                    .w(3.0)
+                    .h(3.0)
+                    .rounded(1.5)
+                    .bg(t.border_strong),
+            );
+            ui.text(format!("{} 行", count(total_rows)))
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
+        }
+        ui.spacer();
+        if table_ix.is_some() {
+            ui.text(format!("按已选 {picked} / {visible_total} 列"))
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
+            if ui
+                .button("")
+                .icon(IconName::Refresh)
+                .ghost()
+                .small()
+                .icon_only()
+                .aria_label("重新读取预览")
+                .w(28.0)
+                .tooltip("重新读取预览")
+                .clicked()
+            {
+                app.refresh_preview();
+                ui.request_repaint();
+            }
+        }
+    });
+
+    if app.preview_loading {
+        preview_loading_state(ui, app);
+    } else if let Some(err) = app.preview_error.clone() {
+        preview_error_state(ui, app, &err);
+    } else if table_ix.is_none() || app.files.is_empty() {
+        preview_hint(
+            ui,
+            "选中一张表后在这里预览前 100 行",
+            "预览只解第一段, 不改变导出队列与勾选状态",
+            false,
+        );
+    } else if picked == 0 {
+        preview_hint(
+            ui,
+            "没有勾选列, 先到「列」里勾选",
+            "预览只显示当前勾选的列",
+            false,
+        );
+    } else if app.preview_columns.is_empty() {
+        preview_hint(
+            ui,
+            "选中一张表后在这里预览前 100 行",
+            "预览只解第一段, 不改变导出队列与勾选状态",
+            false,
+        );
+    } else if app.preview_total == 0 {
+        preview_hint(
+            ui,
+            "这张表没有数据行",
+            "模型里没有可读取的行, 或这是 DirectQuery 表 (本地文件不含数据, 无法预览与导出)",
+            true,
+        );
+    } else {
+        preview_grid(ui, app);
+    }
+}
+
+fn preview_loading_state(ui: &mut Ui<'_>, app: &AppState) {
+    let t = ui.theme();
+    ui.container(
+        Style::column()
+            .w_fill()
+            .fill()
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .gap(10.0),
+    )
+    .children(|ui| {
+        ui.text("正在读取预览…")
+            .text_size(13.0)
+            .font_medium()
+            .text_color(t.foreground);
+        ui.container(Style::row().w(240.0)).children(|ui| {
+            ui.progress(None);
+        });
+        let detail = match &app.preview_preparing {
+            Some((column, columns, name)) if !name.is_empty() => {
+                format!("正在准备第 {column} / {columns} 列 {name}")
+            }
+            Some((column, columns, _)) => format!("正在准备第 {column} / {columns} 列"),
+            None => "正在读取第一段…".to_string(),
+        };
+        ui.text(detail)
+            .text_size(12.0)
+            .text_color(t.muted_foreground);
+    });
+}
+
+fn preview_error_state(ui: &mut Ui<'_>, app: &mut AppState, message: &str) {
+    let t = ui.theme();
+    ui.container(
+        Style::column()
+            .w_fill()
+            .fill()
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .gap(10.0)
+            .px(36.0),
+    )
+    .children(|ui| {
+        ui.row().items_center().gap(7.0).children(|ui| {
+            ui.container(
+                Style::row()
+                    .w(7.0)
+                    .h(7.0)
+                    .rounded(3.5)
+                    .bg(t.danger),
+            );
+            ui.text("预览失败")
+                .text_size(13.0)
+                .font_medium()
+                .text_color(t.danger);
+        });
+        ui.text(message.to_string())
+            .text_size(12.0)
+            .text_color(t.muted_foreground);
+        if ui.button("重试").outline().small().clicked() {
+            app.refresh_preview();
+            ui.request_repaint();
+        }
+    });
+}
+
+fn preview_hint(ui: &mut Ui<'_>, title: &str, sub: &str, emphasized: bool) {
+    let t = ui.theme();
+    ui.container(
+        Style::column()
+            .w_fill()
+            .fill()
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .gap(6.0)
+            .px(36.0),
+    )
+    .children(|ui| {
+        ui.text(title.to_string())
+            .text_size(13.0)
+            .text_color(if emphasized {
+                t.foreground
+            } else {
+                t.muted_foreground
+            });
+        ui.text(sub.to_string())
+            .text_size(12.0)
+            .text_color(t.muted_foreground);
+    });
+}
+
+fn display_units(text: &str) -> usize {
+    text.chars()
+        .map(|c| if (c as u32) >= 0x2E80 { 2 } else { 1 })
+        .sum()
+}
+
+fn is_numeric_type(ty: &str) -> bool {
+    matches!(ty, "Int64" | "Double" | "Decimal" | "Currency")
+}
+
+/// 只读数据网格: 固定表头 + 横向跟随滚动的数据区 + 底部状态行.
+fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
+    let t = ui.theme();
+    let names = &app.preview_columns;
+    let rows = &app.preview_rows;
+    let table = app
+        .selected
+        .and_then(|ix| app.files.get(app.active).and_then(|f| f.tables.get(ix)));
+    let metas: Vec<(String, bool)> = names
+        .iter()
+        .map(|name| {
+            table
+                .and_then(|tb| tb.columns.iter().find(|c| &c.name == name))
+                .map(|c| (c.ty.clone(), c.hidden))
+                .unwrap_or_else(|| (String::new(), false))
+        })
+        .collect();
+    let widths: Vec<f32> = names
+        .iter()
+        .enumerate()
+        .map(|(ci, name)| {
+            let mut units = display_units(name);
+            if let Some((ty, _)) = metas.get(ci) {
+                units = units.max(display_units(ty).min(8));
+            }
+            for row in rows {
+                if let Some(Some(value)) = row.get(ci) {
+                    units = units.max(display_units(value));
+                }
+            }
+            ((units as f32) * 7.4 + 22.0).clamp(72.0, 260.0)
+        })
+        .collect();
+    let total_width = 36.0 + widths.iter().sum::<f32>();
+
+    ui.container(
+        Style::column()
+            .w_fill()
+            .fill()
+            .min_h(0.0),
+    )
+    .children(|ui| {
+        // 表头: 自己也是双向滚动区(不显示滚动条), 横向偏移每帧跟随数据区.
+        let ((), header) = ui
+            .scroll()
+            .both_axes()
+            .w_fill()
+            .h(44.0)
+            .scrollbar(cpui::Scrollbar::Never)
+            .bg(t.muted.alpha(0.45))
+            .children_with_response(|ui| {
+            ui.container(Style::row().h_fill().w(total_width))
+                .children(|ui| {
+                ui.container(
+                    Style::row()
+                        .w(36.0)
+                        .h_fill()
+                        .items_center()
+                        .justify_end()
+                        .pr(8.0),
+                )
+                .children(|ui| {
+                    ui.text("#")
+                        .text_size(11.0)
+                        .text_color(t.muted_foreground);
+                });
+                for (ci, name) in names.iter().enumerate() {
+                    let (ty, hidden) = metas
+                        .get(ci)
+                        .cloned()
+                        .unwrap_or_else(|| (String::new(), false));
+                    let numeric = is_numeric_type(&ty);
+                    let mut cell = Style::column()
+                        .w(widths[ci])
+                        .h_fill()
+                        .justify_center()
+                        .px(10.0)
+                        .gap(2.0);
+                    cell = if numeric {
+                        cell.items_end()
+                    } else {
+                        cell.items_start()
+                    };
+                    ui.container(cell).children(|ui| {
+                        ui.row().items_center().gap(5.0).children(|ui| {
+                            ui.text(name.clone())
+                                .text_size(12.5)
+                                .font_medium()
+                                .text_color(t.foreground)
+                                .truncate();
+                            if hidden {
+                                ui.container(
+                                    Style::row()
+                                        .px(4.0)
+                                        .rounded(4.0)
+                                        .border(1.0, t.border),
+                                )
+                                .children(|ui| {
+                                    ui.text("隐藏")
+                                        .text_size(10.0)
+                                        .text_color(t.muted_foreground);
+                                });
+                            }
+                        });
+                        ui.text(ty)
+                            .text_size(11.0)
+                            .mono()
+                            .text_color(t.muted_foreground);
+                    });
+                }
+            });
+        });
+        ui.container(Style::row().w_fill().h(1.0).bg(t.border));
+
+        // 数据区: 双向滚动.
+        let ((), body) = ui
+            .scroll()
+            .both_axes()
+            .w_fill()
+            .fill()
+            .min_h(0.0)
+            .children_with_response(|ui| {
+                ui.container(Style::column().w(total_width)).children(|ui| {
+                    let row_count = rows.len();
+                    for (ri, row) in rows.iter().enumerate() {
+                        ui.container(Style::row().w_fill().h(30.0).items_center())
+                            .hover(|s| s.bg(t.muted.alpha(0.55)))
+                            .children(|ui| {
+                            ui.container(
+                                Style::row()
+                                    .w(36.0)
+                                    .h_fill()
+                                    .items_center()
+                                    .justify_end()
+                                    .pr(8.0),
+                            )
+                            .children(|ui| {
+                                ui.text(format!("{}", ri + 1))
+                                    .text_size(11.0)
+                                    .mono()
+                                    .text_color(t.muted_foreground);
+                            });
+                            for ci in 0..names.len() {
+                                let (ty, _) = metas
+                                    .get(ci)
+                                    .cloned()
+                                    .unwrap_or_else(|| (String::new(), false));
+                                let numeric = is_numeric_type(&ty);
+                                let mut cell = Style::row()
+                                    .w(widths[ci])
+                                    .h_fill()
+                                    .px(10.0)
+                                    .items_center();
+                                cell = if numeric { cell.justify_end() } else { cell };
+                                ui.container(cell).children(|ui| {
+                                    match row.get(ci).and_then(|v| v.as_deref()) {
+                                        Some(value) => {
+                                            let mut text = ui
+                                                .text(value)
+                                                .text_size(12.5)
+                                                .text_color(t.foreground);
+                                            if numeric {
+                                                text = text.mono().text_size(12.0);
+                                            }
+                                            text.truncate();
+                                        }
+                                        None => {
+                                            ui.text("NULL")
+                                                .text_size(12.0)
+                                                .italic()
+                                                .text_color(t.muted_foreground);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if ri + 1 < row_count {
+                            ui.container(
+                                Style::row()
+                                    .w_fill()
+                                    .h(1.0)
+                                    .bg(t.border.alpha(0.55)),
+                            );
+                        }
+                    }
+                });
+            });
+        // 每帧把数据区的横向偏移同步给表头, 拖动滚动条时两边一起动.
+        let x = ui.scroll_offset_x(&body);
+        ui.set_scroll_offset_x(&header, x);
+
+        ui.container(Style::row().w_fill().h(1.0).bg(t.border));
+        ui.container(
+            Style::row()
+                .w_fill()
+                .h(34.0)
+                .items_center()
+                .justify_between()
+                .px(16.0),
+        )
+        .children(|ui| {
+            ui.text(format!(
+                "仅预览前 {PREVIEW_ROWS} 行"
+            ))
+            .text_size(12.0)
+            .text_color(t.muted_foreground);
+            ui.text(format!(
+                "{} / {} 行",
+                count(rows.len() as u64),
+                count(app.preview_total)
+            ))
+            .text_size(12.0)
+            .text_color(t.muted_foreground);
+        });
+    });
 }
 
 fn toast(ui: &mut Ui<'_>, app: &mut AppState) {

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cpui::{Context, Offscreen, Theme};
 
-use crate::app::{new_loaded_file, AppState, SettingsNav, Stage, UpdatePhase};
+use crate::app::{new_loaded_file, AppState, RightTab, SettingsNav, Stage, UpdatePhase};
 use crate::theme::{warm_dark, warm_light};
 use crate::worker::{ColumnView, TableView};
 
@@ -322,6 +322,82 @@ fn preview_screens() {
     search.settings_open = true;
     search.settings_search = "行数".into();
     render(&mut search, light, "15-settings-search-light");
+}
+
+#[test]
+#[ignore]
+fn preview_tab_shows_rows() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("testdata")
+        .join("small.pbix");
+
+    let mut state = AppState::new();
+    state.settings.auto_check_update = false;
+    state.settings.auto_open_folder = false;
+    state.load_files(vec![src]);
+
+    let mut target = Offscreen::new(1040.0, 720.0, 1.0).unwrap();
+    let mut ctx = Context::new(warm_light());
+    for _ in 0..600 {
+        ctx.frame(&mut target, &mut state);
+        if state.stage == Stage::Ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(state.stage, Stage::Ready, "读取失败: {:?}", state.error);
+
+    state.select_table(0, 0);
+    state.set_right_tab(RightTab::Preview);
+    for _ in 0..600 {
+        ctx.frame(&mut target, &mut state);
+        if !state.preview_loading
+            && (!state.preview_rows.is_empty() || state.preview_error.is_some())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        state.preview_error.is_none(),
+        "预览失败: {:?}",
+        state.preview_error
+    );
+    assert!(!state.preview_rows.is_empty(), "预览应有数据行");
+    println!(
+        "preview rows={} cols={:?} total={}",
+        state.preview_rows.len(),
+        state.preview_columns,
+        state.preview_total
+    );
+    ctx.frame(&mut target, &mut state);
+    ctx.frame(&mut target, &mut state);
+    save_snapshot(&target, "17-preview-light");
+
+    // 拖动横向滚动条后, 表头应与数据列保持对齐.
+    ctx.input.pointer = Some((400.0, 671.0));
+    ctx.frame(&mut target, &mut state);
+    ctx.frame(&mut target, &mut state);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut state);
+    ctx.input.pointer = Some((540.0, 671.0));
+    ctx.frame(&mut target, &mut state);
+    ctx.input.pressed = false;
+    ctx.input.down = false;
+    ctx.input.released = true;
+    ctx.frame(&mut target, &mut state);
+    ctx.input.released = false;
+    ctx.frame(&mut target, &mut state);
+    ctx.frame(&mut target, &mut state);
+    save_snapshot(&target, "19-preview-scrolled-light");
+
+    let mut dark = Context::new(warm_dark());
+    dark.frame(&mut target, &mut state);
+    dark.frame(&mut target, &mut state);
+    save_snapshot(&target, "18-preview-dark");
 }
 
 #[test]

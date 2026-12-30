@@ -284,6 +284,116 @@ impl<'a> ColumnStream<'a> {
     }
 }
 
+/// 预览结果: 第一段里前 `limit` 行, 文本规则与导出完全一致.
+#[derive(Debug, Clone)]
+pub struct PreviewData {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub total_rows: u64,
+}
+
+/// 预览一张表的前 `limit` 行(只解第一段, 不写盘).
+///
+/// 取值走和导出相同的 [`ColumnStream::next_segment`] / [`render_value`], 保证
+/// "预览看到的 = 导出得到的". 取消标志在逐列建流时检查.
+pub fn preview_table(
+    abf: &Abf,
+    data: &[u8],
+    table: &TableInfo,
+    columns: &[String],
+    limit: usize,
+    cancel: Option<&AtomicBool>,
+    mut progress: impl FnMut(ExportProgress),
+) -> Result<PreviewData> {
+    let mut wanted: Vec<&ColumnInfo> = Vec::new();
+    for col in &table.columns {
+        if columns.iter().any(|n| n == &col.name) {
+            wanted.push(col);
+        }
+    }
+    if wanted.is_empty() {
+        return Err(Error::Format("没有可预览的列".into()));
+    }
+    let names: Vec<String> = wanted.iter().map(|c| c.name.clone()).collect();
+    if table.rows == 0 {
+        return Ok(PreviewData {
+            columns: names,
+            rows: Vec::new(),
+            total_rows: 0,
+        });
+    }
+
+    let mut streams: Vec<ColumnStream> = Vec::with_capacity(wanted.len());
+    for (ix, col) in wanted.iter().enumerate() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Ok(PreviewData {
+                columns: names,
+                rows: Vec::new(),
+                total_rows: table.rows,
+            });
+        }
+        progress(ExportProgress::Preparing {
+            column: ix + 1,
+            columns: wanted.len(),
+            name: col.name.clone(),
+        });
+        streams.push(ColumnStream::build(abf, data, col)?);
+    }
+
+    let seg_count = streams[0].segment_count();
+    for s in &streams[1..] {
+        if s.segment_count() != seg_count {
+            return Err(Error::Format(format!(
+                "表的列段数不一致: {} 有 {} 段, {} 有 {} 段",
+                streams[0].col.name,
+                seg_count,
+                s.col.name,
+                s.segment_count()
+            )));
+        }
+    }
+
+    let limit = limit.max(1);
+    let mut rows: Vec<Vec<Option<String>>> = Vec::with_capacity(limit.min(1024));
+    'outer: for _ in 0..seg_count {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let mut segment: Vec<Vec<Option<String>>> = Vec::with_capacity(streams.len());
+        for st in &mut streams {
+            match st.next_segment()? {
+                Some(v) => segment.push(v),
+                None => break 'outer,
+            }
+        }
+        let seg_rows = segment[0].len();
+        for v in &segment[1..] {
+            if v.len() != seg_rows {
+                return Err(Error::Format(format!(
+                    "预览段行数不一致: {seg_rows} 行 vs {} 行",
+                    v.len()
+                )));
+            }
+        }
+        for r in 0..seg_rows {
+            if rows.len() >= limit {
+                break 'outer;
+            }
+            let mut row = Vec::with_capacity(segment.len());
+            for col_values in &segment {
+                row.push(col_values[r].clone());
+            }
+            rows.push(row);
+        }
+    }
+
+    Ok(PreviewData {
+        columns: names,
+        rows,
+        total_rows: table.rows,
+    })
+}
+
 /// 把一张表流式写成 CSV.
 ///
 /// `progress` 在建流阶段每列调用一次、写行阶段每个段边界调用一次.
