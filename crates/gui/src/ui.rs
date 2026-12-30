@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use cpui::{Align, Color, IconName, Side, Style, Ui};
+use cpui::{Align, Color, IconName, Side, Style, Ui, Widget};
 
 use crate::app::{format_uptime, AppState, Stage};
 use crate::theme::popover;
@@ -114,71 +114,92 @@ fn tooltip_below(ui: &mut Ui<'_>, response: &cpui::Response, text: impl std::fmt
     ui.tooltip_with(response, text).side(Side::Bottom);
 }
 
-/// 标题栏的关闭按钮: 悬停红底白叉; 返回是否点击.
-fn window_close_button(ui: &mut Ui<'_>) -> bool {
-    let t = ui.theme();
-    let key = "p2c-window-close-hover";
-    let hovered = ui.local(key, || false);
-    let ((), response) = ui
-        .container(
-            Style::row()
-                .w(26.0)
-                .h(26.0)
-                .items_center()
-                .justify_center()
-                .rounded(6.0)
-                .bg(if hovered { t.danger } else { transparent() }),
-        )
-        .children_with_response(|ui| {
-            let color = if hovered {
-                t.danger_foreground
-            } else {
-                t.muted_foreground
-            };
-            ui.icon(IconName::Close).size(12.0).text_color(color);
-        });
-    if response.hovered() != hovered {
-        ui.local_mut(key, || false, |value| *value = response.hovered());
-        ui.request_repaint_after(Duration::from_millis(16));
+/// 标题栏窗口按钮: 最小化 / 最大化(还原) / 关闭共用同一套尺寸与悬停样式.
+struct WindowButton {
+    icon: IconName,
+    key: &'static str,
+    danger: bool,
+}
+
+impl Widget for WindowButton {
+    fn show(self, ui: &mut Ui<'_>) -> cpui::Response {
+        let t = ui.theme();
+        let hovered = ui.local(self.key, || false);
+        let ((), response) = ui
+            .container(
+                Style::row()
+                    .w(26.0)
+                    .h(26.0)
+                    .items_center()
+                    .justify_center()
+                    .rounded(6.0)
+                    .bg(if hovered {
+                        if self.danger { t.danger } else { t.muted }
+                    } else {
+                        transparent()
+                    }),
+            )
+            .children_with_response(|ui| {
+                let color = if hovered {
+                    if self.danger {
+                        t.danger_foreground
+                    } else {
+                        t.foreground
+                    }
+                } else {
+                    t.muted_foreground
+                };
+                ui.icon(self.icon).size(12.0).text_color(color);
+            });
+        if response.hovered() != hovered {
+            ui.local_mut(self.key, || false, |value| *value = response.hovered());
+            ui.request_repaint_after(Duration::from_millis(16));
+        }
+        response
     }
-    response.clicked()
 }
 
 fn window_buttons(ui: &mut Ui<'_>) {
     let maximized = ui.window_maximized();
     ui.row().gap(4.0).items_center().children(|ui| {
         if ui
-            .button("")
-            .icon(IconName::Minus)
-            .ghost()
-            .small()
-            .icon_only()
+            .add(WindowButton {
+                icon: IconName::Minus,
+                key: "p2c-window-min-hover",
+                danger: false,
+            })
             .aria_label("最小化")
-            .w(26.0)
             .tooltip("最小化")
             .clicked()
         {
             ui.minimize_window();
         }
         if ui
-            .button("")
-            .icon(if maximized {
-                IconName::WindowRestore
-            } else {
-                IconName::WindowMaximize
+            .add(WindowButton {
+                icon: if maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                },
+                key: "p2c-window-max-hover",
+                danger: false,
             })
-            .ghost()
-            .small()
-            .icon_only()
             .aria_label(if maximized { "还原" } else { "最大化" })
-            .w(26.0)
             .maximize_button()
             .tooltip(if maximized { "还原" } else { "最大化" })
             .clicked()
         {
             ui.set_window_maximized(!maximized);
         }
-        if window_close_button(ui) {
+        if ui
+            .add(WindowButton {
+                icon: IconName::Close,
+                key: "p2c-window-close-hover",
+                danger: true,
+            })
+            .aria_label("关闭")
+            .clicked()
+        {
             ui.request_close();
         }
     });
@@ -235,20 +256,6 @@ fn left_card(ui: &mut Ui<'_>, app: &mut AppState) {
                     .tooltip("检查更新")
                     .response();
                 update_trigger = Some(trig);
-
-                if ui
-                    .button("")
-                    .icon(if app.dark { IconName::Moon } else { IconName::Sun })
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .aria_label("切换主题")
-                    .w(28.0)
-                    .tooltip(if app.dark { "切到亮色" } else { "切到暗色" })
-                    .clicked()
-                {
-                    app.toggle_theme(ui);
-                }
 
                 ui.spacer();
 

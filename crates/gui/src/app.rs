@@ -33,7 +33,6 @@ pub(crate) enum SettingsNav {
     #[default]
     Appearance,
     Export,
-    Update,
     About,
 }
 
@@ -42,8 +41,7 @@ impl SettingsNav {
         match self {
             Self::Appearance => 0,
             Self::Export => 1,
-            Self::Update => 2,
-            Self::About => 3,
+            Self::About => 2,
         }
     }
 }

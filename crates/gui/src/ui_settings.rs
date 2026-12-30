@@ -1,8 +1,9 @@
 //! 设置弹窗与检查更新卡片.
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
-use cpui::{IconName, Style, Theme, Ui};
+use cpui::{Bitmap, IconName, Style, Theme, Ui};
 
 use crate::app::{
     delimiter_index, format_ago, format_mb, AppState, SettingsNav, Stage, UpdatePhase,
@@ -28,7 +29,6 @@ enum SettingKind {
     AutoFolder,
     AutoCheckUpdate,
     UpdateSource,
-    Version,
     Repos,
     SettingsFile,
 }
@@ -167,7 +167,6 @@ pub(crate) fn settings_dialog(ui: &mut Ui<'_>, app: &mut AppState) {
                             .children(|ui| {
                                 nav_item(ui, app, "外观", SettingsNav::Appearance);
                                 nav_item(ui, app, "导出", SettingsNav::Export);
-                                nav_item(ui, app, "更新", SettingsNav::Update);
                                 nav_item(ui, app, "关于", SettingsNav::About);
                             });
 
@@ -249,7 +248,6 @@ fn nav_item(ui: &mut Ui<'_>, app: &mut AppState, label: &'static str, target: Se
     let key = match target {
         SettingsNav::Appearance => "p2c-nav-hover-appearance",
         SettingsNav::Export => "p2c-nav-hover-export",
-        SettingsNav::Update => "p2c-nav-hover-update",
         SettingsNav::About => "p2c-nav-hover-about",
     };
     let hovered = ui.local(key, || false);
@@ -293,6 +291,43 @@ fn nav_item(ui: &mut Ui<'_>, app: &mut AppState, label: &'static str, target: Se
         app.settings_nav = target;
         ui.request_repaint();
     }
+}
+
+/// 关于页顶部: 软件图标、名称、版本号与版权.
+fn about_hero(ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    static ICON: OnceLock<Bitmap> = OnceLock::new();
+    let icon = ICON.get_or_init(|| {
+        Bitmap::from_png(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/p2c_icon.png"
+        )))
+        .expect("应用图标解码失败")
+    });
+    ui.container(
+        Style::column()
+            .w_fill()
+            .items_center()
+            .rounded(10.0)
+            .bg(t.surface)
+            .pt(28.0)
+            .pb(24.0),
+    )
+    .children(|ui| {
+        ui.image(icon).size(64, 64);
+        ui.container(Style::column().items_center().gap(4.0).pt(10.0)).children(|ui| {
+            ui.text("pbix2csv")
+                .text_size(18.0)
+                .font_semibold()
+                .text_color(t.foreground);
+            ui.text(format!("版本 {}", env!("CARGO_PKG_VERSION")))
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
+            ui.text("© 2026 tansen")
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
+        });
+    });
 }
 
 fn settings_scroll(ui: &mut Ui<'_>, app: &mut AppState) {
@@ -371,17 +406,13 @@ fn settings_scroll(ui: &mut Ui<'_>, app: &mut AppState) {
         ),
     ];
 
-    let update_rows = vec![
+    let about_rows = vec![
         spec(
             "自动检查更新",
             "启动时检查一次, 每天最多一次",
             SettingKind::AutoCheckUpdate,
         ),
         spec("更新源", "", SettingKind::UpdateSource),
-    ];
-
-    let about_rows = vec![
-        spec("版本", "当前安装的版本号", SettingKind::Version),
         spec("仓库", "在浏览器里打开源码仓库", SettingKind::Repos),
         spec(
             "设置文件",
@@ -399,10 +430,12 @@ fn settings_scroll(ui: &mut Ui<'_>, app: &mut AppState) {
         .pb(16.0)
         .children(|ui| {
             ui.container(Style::column().w_fill().gap(24.0)).children(|ui| {
-                let sections: [(&'static str, Vec<SettingSpec>); 4] = [
+                if query.is_empty() && app.settings_nav == SettingsNav::About {
+                    about_hero(ui);
+                }
+                let sections: [(&'static str, Vec<SettingSpec>); 3] = [
                     ("外观", appearance_rows),
                     ("导出", export_rows),
-                    ("更新", update_rows),
                     ("关于", about_rows),
                 ];
                 let mut shown_any = false;
@@ -447,7 +480,6 @@ fn render_section(ui: &mut Ui<'_>, app: &mut AppState, title: &'static str, rows
             Style::column()
                 .w_fill()
                 .rounded(10.0)
-                .border(1.0, t.border)
                 .bg(t.surface),
         )
         .children(|ui| {
@@ -455,7 +487,7 @@ fn render_section(ui: &mut Ui<'_>, app: &mut AppState, title: &'static str, rows
             for (ix, row) in rows.into_iter().enumerate() {
                 setting_row(ui, app, row);
                 if ix + 1 < count {
-                    ui.container(Style::row().w_fill().h(1.0).bg(t.border));
+                    ui.container(Style::row().w_fill().h(1.0).mx(16.0).bg(t.border));
                 }
             }
         });
@@ -492,7 +524,6 @@ fn setting_row(ui: &mut Ui<'_>, app: &mut AppState, row: SettingSpec) {
 }
 
 fn render_control(ui: &mut Ui<'_>, app: &mut AppState, kind: SettingKind) {
-    let t = ui.theme();
     match kind {
         SettingKind::Theme => {
             let mut dark = app.dark;
@@ -674,11 +705,6 @@ fn render_control(ui: &mut Ui<'_>, app: &mut AppState, kind: SettingKind) {
                     UpdateSource::Github
                 });
             }
-        }
-        SettingKind::Version => {
-            ui.text(format!("pbix2csv v{}", env!("CARGO_PKG_VERSION")))
-                .text_size(12.0)
-                .text_color(t.muted_foreground);
         }
         SettingKind::Repos => {
             ui.row().items_center().gap(8.0).children(|ui| {

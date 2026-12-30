@@ -465,22 +465,6 @@ fn click_recent_loads_without_toggling() {
 
 #[test]
 #[ignore]
-fn theme_button_toggles() {
-    let mut state = AppState::new();
-    state.settings.auto_check_update = false;
-    state.dark = false;
-    let before = state.dark;
-    let mut target = Offscreen::new(1040.0, 720.0, 1.0).unwrap();
-    let mut ctx = Context::new(warm_light());
-    ctx.frame(&mut target, &mut state);
-    ctx.frame(&mut target, &mut state);
-    // 左卡片标题栏第三个图标: 主题切换.
-    click_at(&mut ctx, &mut target, &mut state, (84.0, 28.0));
-    assert_ne!(state.dark, before, "点击主题按钮后 dark 应取反");
-}
-
-#[test]
-#[ignore]
 fn gui_export_multi_file_queue() {
     use cpui::accesskit::Role;
 
