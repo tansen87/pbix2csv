@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use pbix2csv_core::abf::Abf;
 use pbix2csv_core::csv::{CsvOptions, Sanitize};
-use pbix2csv_core::export::{export_table, preview_table, ExportOptions, ExportProgress};
+use pbix2csv_core::dictionary::PreviewCache;
+use pbix2csv_core::export::{
+    export_table, preview_table_parallel, ExportOptions, ExportProgress,
+};
 use pbix2csv_core::metadata::Model;
 use pbix2csv_core::parquet_export::export_parquet_table;
 use pbix2csv_core::verify::{verify_csv_file, verify_parquet_file};
@@ -99,12 +102,11 @@ pub enum Command {
 
 pub enum Event {
     Opened(PathBuf, Vec<TableView>),
-    /// 预览建流阶段: 准备第 `column` 列(共 `columns` 列)
-    PreviewPreparing {
+    /// 预览的某一列读完(列并行时按完成顺序到达)
+    PreviewColumn {
         seq: u64,
-        column: usize,
-        columns: usize,
-        name: String,
+        index: usize,
+        values: Vec<Option<String>>,
     },
     /// 预览读取完成: 列名、前 N 行、表总行数
     PreviewReady {
@@ -149,6 +151,56 @@ struct Loaded {
     path: PathBuf,
     data: AbfData,
     model: Model,
+    /// 预览字典页缓存(切表/切列/刷新时复用)
+    preview_cache: PreviewCache,
+}
+
+/// 最近打开的几个模型: 多文件队列里切文件预览不必重新解压/建 SQLite.
+const MODEL_CACHE_MAX: usize = 3;
+
+struct ModelCache {
+    entries: Vec<Loaded>,
+    current: Option<usize>,
+}
+
+impl ModelCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            current: None,
+        }
+    }
+
+    fn open(&mut self, path: &PathBuf) -> Result<(), String> {
+        if let Some(pos) = self.entries.iter().position(|e| &e.path == path) {
+            // 命中缓存: 移到末尾保持 LRU 顺序
+            if pos + 1 != self.entries.len() {
+                let entry = self.entries.remove(pos);
+                self.entries.push(entry);
+            }
+            self.current = Some(self.entries.len() - 1);
+            return Ok(());
+        }
+        let state = open(path)?;
+        if self.entries.len() >= MODEL_CACHE_MAX {
+            self.entries.remove(0);
+        }
+        self.entries.push(state);
+        self.current = Some(self.entries.len() - 1);
+        Ok(())
+    }
+
+    fn current(&self) -> Option<&Loaded> {
+        self.current.and_then(|i| self.entries.get(i))
+    }
+
+    fn current_mut(&mut self) -> Option<&mut Loaded> {
+        self.current.and_then(|i| self.entries.get_mut(i))
+    }
+
+    fn clear_current(&mut self) {
+        self.current = None;
+    }
 }
 
 impl Worker {
@@ -198,13 +250,13 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
     let _ = std::fs::create_dir_all(&cache_dir);
     pbix2csv_core::cache::cleanup_expired(&cache_dir, pbix2csv_core::cache::MAX_AGE);
 
-    let mut loaded: Option<Loaded> = None;
+    let mut cache = ModelCache::new();
 
     while let Ok(command) = commands.recv() {
         // 线程里 panic 的话, 事件通道不会再有消息, 界面会一直停在"导出中";
         // 所以每条命令都兜住 panic, 把它变成一条失败事件发回去
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle(&mut loaded, command, &events);
+            handle(&mut cache, command, &events);
         }));
         if let Err(payload) = outcome {
             let message = payload
@@ -220,34 +272,38 @@ fn run(commands: Receiver<Command>, events: Sender<Event>) {
     }
 }
 
-fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>) {
+fn handle(cache: &mut ModelCache, command: Command, events: &Sender<Event>) {
     match command {
-        Command::Open(path) => match open(&path) {
-            Ok(state) => {
-                let tables = state
-                    .model
-                    .tables
-                    .iter()
-                    .filter(|t| !t.system)
-                    .map(|t| TableView {
-                        name: t.name.clone(),
-                        rows: t.rows,
-                        columns: t
-                            .columns
+        Command::Open(path) => match cache.open(&path) {
+            Ok(()) => {
+                let tables = cache
+                    .current()
+                    .map(|state| {
+                        state
+                            .model
+                            .tables
                             .iter()
-                            .map(|c| ColumnView {
-                                name: c.name.clone(),
-                                ty: c.ty.label(),
-                                hidden: c.hidden,
+                            .filter(|t| !t.system)
+                            .map(|t| TableView {
+                                name: t.name.clone(),
+                                rows: t.rows,
+                                columns: t
+                                    .columns
+                                    .iter()
+                                    .map(|c| ColumnView {
+                                        name: c.name.clone(),
+                                        ty: c.ty.label(),
+                                        hidden: c.hidden,
+                                    })
+                                    .collect(),
                             })
-                            .collect(),
+                            .collect::<Vec<_>>()
                     })
-                    .collect::<Vec<_>>();
-                *loaded = Some(state);
+                    .unwrap_or_default();
                 let _ = events.send(Event::Opened(path, tables));
             }
             Err(message) => {
-                *loaded = None;
+                cache.clear_current();
                 let _ = events.send(Event::Failed {
                     stage: "读取",
                     message,
@@ -262,14 +318,20 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             limit,
             cancel,
         } => {
-            let Some(state) = loaded.as_ref() else {
+            let Some(state) = cache.current_mut() else {
                 let _ = events.send(Event::PreviewFailed {
                     seq,
                     message: "模型还没加载好".into(),
                 });
                 return;
             };
-            let abf = match Abf::parse(state.data.as_slice()) {
+            let Loaded {
+                data,
+                model,
+                preview_cache,
+                ..
+            } = state;
+            let abf = match Abf::parse(data.as_slice()) {
                 Ok(abf) => abf,
                 Err(e) => {
                     let _ = events.send(Event::PreviewFailed {
@@ -279,36 +341,26 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
                     return;
                 }
             };
-            let Some(target) = state.model.tables.iter().find(|t| t.name == table) else {
+            let Some(target) = model.tables.iter().find(|t| t.name == table) else {
                 let _ = events.send(Event::PreviewFailed {
                     seq,
                     message: format!("模型里没有表 {table:?}"),
                 });
                 return;
             };
-            let mut progress = |event: ExportProgress| {
-                if let ExportProgress::Preparing {
-                    column,
-                    columns,
-                    name,
-                } = event
-                {
-                    let _ = events.send(Event::PreviewPreparing {
-                        seq,
-                        column,
-                        columns,
-                        name,
-                    });
-                }
-            };
-            match preview_table(
+            let mut on_column =
+                |index: usize, _columns: usize, _name: String, values: Vec<Option<String>>| {
+                    let _ = events.send(Event::PreviewColumn { seq, index, values });
+                };
+            match preview_table_parallel(
                 &abf,
-                state.data.as_slice(),
+                data.as_slice(),
                 target,
                 &columns,
                 limit,
                 Some(&cancel),
-                &mut progress,
+                preview_cache,
+                &mut on_column,
             ) {
                 Ok(data) => {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -343,7 +395,7 @@ fn handle(loaded: &mut Option<Loaded>, command: Command, events: &Sender<Event>)
             format,
             csv,
         } => {
-            let Some(state) = loaded.as_ref() else {
+            let Some(state) = cache.current() else {
                 let _ = events.send(Event::Failed {
                     stage: "导出",
                     message: "模型还没加载好".into(),
@@ -386,6 +438,7 @@ fn open(path: &PathBuf) -> Result<Loaded, String> {
         path: path.clone(),
         data,
         model,
+        preview_cache: PreviewCache::default(),
     })
 }
 

@@ -1252,7 +1252,8 @@ fn preview_pane(ui: &mut Ui<'_>, app: &mut AppState) {
         }
     });
 
-    if app.preview_loading {
+    let loaded_cols = app.preview_loaded_columns();
+    if app.preview_loading && loaded_cols == 0 {
         preview_loading_state(ui, app);
     } else if let Some(err) = app.preview_error.clone() {
         preview_error_state(ui, app, &err);
@@ -1277,7 +1278,7 @@ fn preview_pane(ui: &mut Ui<'_>, app: &mut AppState) {
             "预览只解第一段, 不改变导出队列与勾选状态",
             false,
         );
-    } else if app.preview_total == 0 {
+    } else if app.preview_total == 0 && !app.preview_loading {
         preview_hint(
             ui,
             "这张表没有数据行",
@@ -1308,12 +1309,10 @@ fn preview_loading_state(ui: &mut Ui<'_>, app: &AppState) {
         ui.container(Style::row().w(240.0)).children(|ui| {
             ui.progress(None);
         });
-        let detail = match &app.preview_preparing {
-            Some((column, columns, name)) if !name.is_empty() => {
-                format!("正在准备第 {column} / {columns} 列 {name}")
-            }
-            Some((column, columns, _)) => format!("正在准备第 {column} / {columns} 列"),
-            None => "正在读取第一段…".to_string(),
+        let detail = if app.preview_columns.is_empty() {
+            "正在读取第一段…".to_string()
+        } else {
+            format!("正在并行读取 {} 列…", app.preview_columns.len())
         };
         ui.text(detail)
             .text_size(12.0)
@@ -1397,7 +1396,8 @@ fn is_numeric_type(ty: &str) -> bool {
 fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
     let t = ui.theme();
     let names = &app.preview_columns;
-    let rows = &app.preview_rows;
+    let values = &app.preview_values;
+    let row_count = app.preview_row_count();
     let table = app
         .selected
         .and_then(|ix| app.files.get(app.active).and_then(|f| f.tables.get(ix)));
@@ -1418,9 +1418,11 @@ fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
             if let Some((ty, _)) = metas.get(ci) {
                 units = units.max(display_units(ty).min(8));
             }
-            for row in rows {
-                if let Some(Some(value)) = row.get(ci) {
-                    units = units.max(display_units(value));
+            if let Some(column) = values.get(ci).and_then(|v| v.as_ref()) {
+                for cell in column {
+                    if let Some(value) = cell {
+                        units = units.max(display_units(value));
+                    }
                 }
             }
             ((units as f32) * 7.4 + 22.0).clamp(72.0, 260.0)
@@ -1516,8 +1518,7 @@ fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
             .min_h(0.0)
             .children_with_response(|ui| {
                 ui.container(Style::column().w(total_width)).children(|ui| {
-                    let row_count = rows.len();
-                    for (ri, row) in rows.iter().enumerate() {
+                    for ri in 0..row_count {
                         ui.container(Style::row().w_fill().h(30.0).items_center())
                             .hover(|s| s.bg(t.muted.alpha(0.55)))
                             .children(|ui| {
@@ -1548,22 +1549,37 @@ fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
                                     .items_center();
                                 cell = if numeric { cell.justify_end() } else { cell };
                                 ui.container(cell).children(|ui| {
-                                    match row.get(ci).and_then(|v| v.as_deref()) {
-                                        Some(value) => {
-                                            let mut text = ui
-                                                .text(value)
-                                                .text_size(12.5)
-                                                .text_color(t.foreground);
-                                            if numeric {
-                                                text = text.mono().text_size(12.0);
-                                            }
-                                            text.truncate();
-                                        }
+                                    let column = values.get(ci).and_then(|v| v.as_ref());
+                                    match column {
+                                        // 这一列还没读完: 用浅色占位条
                                         None => {
-                                            ui.text("NULL")
-                                                .text_size(12.0)
-                                                .italic()
-                                                .text_color(t.muted_foreground);
+                                            ui.container(
+                                                Style::row()
+                                                    .w((widths[ci] - 20.0).max(12.0))
+                                                    .h(10.0)
+                                                    .rounded(4.0)
+                                                    .bg(t.muted),
+                                            );
+                                        }
+                                        Some(column) => {
+                                            match column.get(ri).and_then(|v| v.as_deref()) {
+                                                Some(value) => {
+                                                    let mut text = ui
+                                                        .text(value)
+                                                        .text_size(12.5)
+                                                        .text_color(t.foreground);
+                                                    if numeric {
+                                                        text = text.mono().text_size(12.0);
+                                                    }
+                                                    text.truncate();
+                                                }
+                                                None => {
+                                                    ui.text("NULL")
+                                                        .text_size(12.0)
+                                                        .italic()
+                                                        .text_color(t.muted_foreground);
+                                                }
+                                            }
                                         }
                                     }
                                 });
@@ -1594,14 +1610,21 @@ fn preview_grid(ui: &mut Ui<'_>, app: &AppState) {
                 .px(16.0),
         )
         .children(|ui| {
-            ui.text(format!(
-                "仅预览前 {PREVIEW_ROWS} 行"
-            ))
-            .text_size(12.0)
-            .text_color(t.muted_foreground);
+            let left_text = if app.preview_loading {
+                format!(
+                    "正在读取预览… 已读取 {} / {} 列",
+                    app.preview_loaded_columns(),
+                    names.len()
+                )
+            } else {
+                format!("仅预览前 {PREVIEW_ROWS} 行")
+            };
+            ui.text(left_text)
+                .text_size(12.0)
+                .text_color(t.muted_foreground);
             ui.text(format!(
                 "{} / {} 行",
-                count(rows.len() as u64),
+                count(row_count as u64),
                 count(app.preview_total)
             ))
             .text_size(12.0)

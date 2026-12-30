@@ -65,6 +65,23 @@ struct PreviewKey {
     columns: Vec<String>,
 }
 
+/// 前端预览结果缓存的键(用路径与表名, 不受队列增删导致下标变化影响).
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewCacheKey {
+    file: PathBuf,
+    table: String,
+    columns: Vec<String>,
+}
+
+struct PreviewSnapshot {
+    columns: Vec<String>,
+    values: Vec<Vec<Option<String>>>,
+    total_rows: u64,
+}
+
+/// 前端保留最近几张表的预览结果.
+const PREVIEW_RESULTS_MAX: usize = 6;
+
 fn default_true() -> bool {
     true
 }
@@ -800,12 +817,12 @@ pub struct AppState {
     pub(crate) stopwatch: Stopwatch,
     /// 右侧卡片当前页签
     pub(crate) right_tab: RightTab,
-    pub(crate) preview_rows: Vec<Vec<Option<String>>>,
+    /// 预览列名(请求发出时就按勾选列填好, 用于渐进显示)
     pub(crate) preview_columns: Vec<String>,
+    /// 预览各列数据; None 表示这一列还没读完(显示占位)
+    pub(crate) preview_values: Vec<Option<Vec<Option<String>>>>,
     pub(crate) preview_total: u64,
     pub(crate) preview_loading: bool,
-    /// 预览建流阶段: 第几列(共几列)、列名
-    pub(crate) preview_preparing: Option<(usize, usize, String)>,
     pub(crate) preview_error: Option<String>,
     /// 当前预览请求的条件; None 表示还没请求或需要重读
     preview_key: Option<PreviewKey>,
@@ -814,6 +831,8 @@ pub struct AppState {
     preview_cancel: Arc<AtomicBool>,
     /// 预览需要切到另一个文件时, 等 Opened 回来再发 Preview 命令
     preview_wait_open: Option<(PreviewKey, u64, PathBuf)>,
+    /// 最近几张表的预览结果缓存(LRU, 末尾最新)
+    preview_results: Vec<(PreviewCacheKey, PreviewSnapshot)>,
     update_rx: Option<Receiver<Result<Option<Release>, String>>>,
     install_rx: Option<Receiver<Result<PathBuf, String>>>,
     download_track: Option<Arc<DownloadTrack>>,
@@ -873,16 +892,16 @@ impl AppState {
             settings_nav: SettingsNav::Appearance,
             stopwatch: Stopwatch::new(),
             right_tab: RightTab::Columns,
-            preview_rows: Vec::new(),
             preview_columns: Vec::new(),
+            preview_values: Vec::new(),
             preview_total: 0,
             preview_loading: false,
-            preview_preparing: None,
             preview_error: None,
             preview_key: None,
             preview_seq: 0,
             preview_cancel: Arc::new(AtomicBool::new(false)),
             preview_wait_open: None,
+            preview_results: Vec::new(),
             update_rx: None,
             install_rx: None,
             download_track: None,
@@ -1473,11 +1492,12 @@ impl AppState {
         }
     }
 
-    /// 重新读取当前表的预览.
+    /// 重新读取当前表的预览(清掉前端缓存, worker 的字典页缓存仍保留).
     pub(crate) fn refresh_preview(&mut self) {
         self.cancel_preview_loading();
+        self.preview_results.clear();
         self.preview_error = None;
-        self.preview_rows.clear();
+        self.preview_values.clear();
         self.preview_columns.clear();
         self.preview_total = 0;
     }
@@ -1488,7 +1508,6 @@ impl AppState {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         self.preview_cancel = Arc::new(AtomicBool::new(false));
         self.preview_loading = false;
-        self.preview_preparing = None;
         self.preview_key = None;
         self.polling = self.stage == Stage::Exporting
             || self.stage == Stage::Loading
@@ -1499,10 +1518,21 @@ impl AppState {
     fn reset_preview(&mut self) {
         self.cancel_preview_loading();
         self.preview_error = None;
-        self.preview_rows.clear();
+        self.preview_values.clear();
         self.preview_columns.clear();
         self.preview_total = 0;
         self.preview_wait_open = None;
+        self.preview_results.clear();
+    }
+
+    fn preview_cache_key(&self, key: &PreviewKey) -> Option<PreviewCacheKey> {
+        let item = self.files.get(key.file_ix)?;
+        let table = item.tables.get(key.table_ix)?;
+        Some(PreviewCacheKey {
+            file: item.path.clone(),
+            table: table.name.clone(),
+            columns: key.columns.clone(),
+        })
     }
 
     fn desired_preview_key(&self) -> Option<PreviewKey> {
@@ -1536,16 +1566,42 @@ impl AppState {
         self.preview_seq = self.preview_seq.wrapping_add(1);
         let seq = self.preview_seq;
         self.preview_cancel = Arc::new(AtomicBool::new(false));
-        self.preview_rows.clear();
+        self.preview_values.clear();
         self.preview_columns.clear();
         self.preview_total = 0;
         self.preview_error = None;
-        self.preview_preparing = None;
         self.preview_key = desired.clone();
         let Some(key) = desired else {
             self.preview_loading = false;
             return;
         };
+        // 先把列名、总行数填上: 网格立刻有表头, 未读完的列显示占位
+        self.preview_columns = key.columns.clone();
+        self.preview_values = vec![None; key.columns.len()];
+        self.preview_total = self
+            .files
+            .get(key.file_ix)
+            .and_then(|f| f.tables.get(key.table_ix))
+            .map(|t| t.rows)
+            .unwrap_or(0);
+        // 命中前端缓存: 直接恢复上次结果, 不再请求 worker
+        if let Some(cache_key) = self.preview_cache_key(&key) {
+            if let Some(pos) = self
+                .preview_results
+                .iter()
+                .position(|(k, _)| *k == cache_key)
+            {
+                let entry = self.preview_results.remove(pos);
+                self.preview_columns = entry.1.columns.clone();
+                self.preview_values = entry.1.values.iter().cloned().map(Some).collect();
+                self.preview_total = entry.1.total_rows;
+                self.preview_results.push(entry);
+                self.preview_loading = false;
+                self.preview_error = None;
+                self.preview_key = Some(key);
+                return;
+            }
+        }
         self.preview_loading = true;
         if self.worker_loaded != Some(key.file_ix) {
             let Some(path) = self.files.get(key.file_ix).map(|f| f.path.clone()) else {
@@ -1578,6 +1634,21 @@ impl AppState {
         });
         self.preview_loading = true;
         self.polling = true;
+    }
+
+    /// 已经读完的预览列数.
+    pub(crate) fn preview_loaded_columns(&self) -> usize {
+        self.preview_values.iter().filter(|v| v.is_some()).count()
+    }
+
+    /// 预览当前能显示的数据行数(取已读完列的最大长度).
+    pub(crate) fn preview_row_count(&self) -> usize {
+        self.preview_values
+            .iter()
+            .filter_map(|v| v.as_ref())
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
     }
 
     /// 指定文件里这张表要导出的列名; 空的说明一列都没勾.
@@ -1955,7 +2026,6 @@ impl AppState {
                     }]);
                 } else if self.preview_loading {
                     self.preview_loading = false;
-                    self.preview_preparing = None;
                     self.preview_error = Some("后台线程已退出, 没有返回结果".into());
                     self.polling = false;
                 }
@@ -2032,14 +2102,11 @@ impl AppState {
                         finished = true;
                     }
                 }
-                Event::PreviewPreparing {
-                    seq,
-                    column,
-                    columns,
-                    name,
-                } => {
+                Event::PreviewColumn { seq, index, values } => {
                     if seq == self.preview_seq {
-                        self.preview_preparing = Some((column, columns, name));
+                        if let Some(slot) = self.preview_values.get_mut(index) {
+                            *slot = Some(values);
+                        }
                     }
                 }
                 Event::PreviewReady {
@@ -2049,20 +2116,39 @@ impl AppState {
                     total_rows,
                 } => {
                     if seq == self.preview_seq {
+                        let values: Vec<Vec<Option<String>>> = (0..columns.len())
+                            .map(|ci| {
+                                rows.iter()
+                                    .map(|row| row.get(ci).cloned().unwrap_or(None))
+                                    .collect()
+                            })
+                            .collect();
+                        if let Some(key) = self.preview_key.clone() {
+                            if let Some(cache_key) = self.preview_cache_key(&key) {
+                                let snapshot = PreviewSnapshot {
+                                    columns: columns.clone(),
+                                    values: values.clone(),
+                                    total_rows,
+                                };
+                                self.preview_results.retain(|(k, _)| *k != cache_key);
+                                if self.preview_results.len() >= PREVIEW_RESULTS_MAX {
+                                    self.preview_results.remove(0);
+                                }
+                                self.preview_results.push((cache_key, snapshot));
+                            }
+                        }
                         self.preview_loading = false;
-                        self.preview_preparing = None;
                         self.preview_error = None;
                         self.preview_columns = columns;
-                        self.preview_rows = rows;
+                        self.preview_values = values.into_iter().map(Some).collect();
                         self.preview_total = total_rows;
                     }
                 }
                 Event::PreviewFailed { seq, message } => {
                     if seq == self.preview_seq {
                         self.preview_loading = false;
-                        self.preview_preparing = None;
                         self.preview_error = Some(message);
-                        self.preview_rows.clear();
+                        self.preview_values.clear();
                         self.preview_columns.clear();
                     }
                 }
@@ -2143,7 +2229,6 @@ impl AppState {
                             self.worker_loaded = None;
                             if seq == self.preview_seq && self.preview_key.as_ref() == Some(&key) {
                                 self.preview_loading = false;
-                                self.preview_preparing = None;
                                 self.preview_error = Some(message);
                             }
                         }

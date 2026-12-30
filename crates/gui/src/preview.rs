@@ -354,7 +354,7 @@ fn preview_tab_shows_rows() {
     for _ in 0..600 {
         ctx.frame(&mut target, &mut state);
         if !state.preview_loading
-            && (!state.preview_rows.is_empty() || state.preview_error.is_some())
+            && (state.preview_row_count() > 0 || state.preview_error.is_some())
         {
             break;
         }
@@ -365,16 +365,39 @@ fn preview_tab_shows_rows() {
         "预览失败: {:?}",
         state.preview_error
     );
-    assert!(!state.preview_rows.is_empty(), "预览应有数据行");
+    assert!(state.preview_row_count() > 0, "预览应有数据行");
     println!(
         "preview rows={} cols={:?} total={}",
-        state.preview_rows.len(),
+        state.preview_row_count(),
         state.preview_columns,
         state.preview_total
     );
     ctx.frame(&mut target, &mut state);
     ctx.frame(&mut target, &mut state);
     save_snapshot(&target, "17-preview-light");
+
+    // 切到列再切回预览: 命中前端缓存, 不应重新进入读取中.
+    state.set_right_tab(RightTab::Columns);
+    ctx.frame(&mut target, &mut state);
+    state.set_right_tab(RightTab::Preview);
+    ctx.frame(&mut target, &mut state);
+    assert!(!state.preview_loading, "切回预览应直接命中缓存");
+    assert!(state.preview_row_count() > 0, "缓存命中后应保留数据");
+
+    // 改掉一列再改回来: 回来时命中缓存, 不再进入读取中.
+    state.toggle_column(0, 0, false);
+    for _ in 0..600 {
+        ctx.frame(&mut target, &mut state);
+        if !state.preview_loading && state.preview_row_count() > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(state.preview_row_count() > 0, "改列后的预览应有数据");
+    state.toggle_column(0, 0, true);
+    ctx.frame(&mut target, &mut state);
+    assert!(!state.preview_loading, "改回原列应命中预览缓存");
+    assert_eq!(state.preview_row_count(), 100);
 
     // 拖动横向滚动条后, 表头应与数据列保持对齐.
     ctx.input.pointer = Some((400.0, 671.0));

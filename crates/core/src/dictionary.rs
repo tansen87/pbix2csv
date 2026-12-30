@@ -20,6 +20,8 @@
 //!
 //! 数据 ID 从 3 开始(2 是 NULL 哨兵).页按顺序解码, 页内按 handle 的位偏移切分.
 
+use std::collections::HashMap;
+
 use pbix2csv_xmhuffman::Charset;
 
 use crate::{Error, Result};
@@ -384,6 +386,295 @@ pub fn parse_string_dictionary(bytes: &[u8]) -> Result<StringDictionary> {
     Ok(StringDictionary { values })
 }
 
+/// 一张字符串字典已解码的页缓存(跨多次预览复用).
+#[derive(Default)]
+pub struct StringPageCache {
+    /// 页号 → (该页在句柄表里的起始下标, 页内字符串)
+    pages: HashMap<usize, (usize, Vec<String>)>,
+}
+
+const MAX_CACHED_PAGES: usize = 128;
+
+impl StringPageCache {
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    fn insert(&mut self, pid: usize, lo: usize, strings: Vec<String>) {
+        if self.pages.len() >= MAX_CACHED_PAGES && !self.pages.contains_key(&pid) {
+            if let Some(&victim) = self.pages.keys().next() {
+                self.pages.remove(&victim);
+            }
+        }
+        self.pages.insert(pid, (lo, strings));
+    }
+}
+
+/// 预览缓存: 字典条目名 → 页缓存.
+#[derive(Default)]
+pub struct PreviewCache {
+    dictionaries: HashMap<String, StringPageCache>,
+}
+
+impl PreviewCache {
+    pub fn dictionary(&mut self, name: &str) -> &mut StringPageCache {
+        self.dictionaries.entry(name.to_string()).or_default()
+    }
+
+    /// 取出一份字典的页缓存, 供并行预览的某一列独占使用.
+    pub fn take_dictionary(&mut self, name: &str) -> StringPageCache {
+        self.dictionaries.remove(name).unwrap_or_default()
+    }
+
+    /// 并行预览结束后把页缓存放回去(空缓存不占位).
+    pub fn put_dictionary(&mut self, name: &str, cache: StringPageCache) {
+        if !cache.is_empty() {
+            self.dictionaries.insert(name.to_string(), cache);
+        }
+    }
+}
+
+/// 预览用的懒字符串字典: 只解析页目录和句柄表位置, 按需解码命中的页.
+///
+/// 与 [`parse_string_dictionary`] 的取值语义完全一致; 句柄表若不符合
+/// "按页号、页内偏移有序" 的常规布局, 会自动退回全量解析保证正确.
+pub struct LazyStringDictionary<'a> {
+    bytes: &'a [u8],
+    pages: Vec<LazyPage<'a>>,
+    handles: &'a [u8],
+    handle_count: usize,
+    fallback: Option<StringDictionary>,
+}
+
+struct LazyPage<'a> {
+    compressed: bool,
+    string_count: u64,
+    total_bits: u64,
+    charset_type_id: u32,
+    charset_used: u8,
+    encode_array: &'a [u8],
+    buffer: &'a [u8],
+    chars: &'a [u8],
+}
+
+impl<'a> LazyStringDictionary<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self> {
+        let mut cur = Cur::new(bytes);
+
+        let dictionary_type = cur.i32()?;
+        if dictionary_type != 2 {
+            return Err(Error::Unsupported(format!(
+                "字典类型 {dictionary_type} 不是字符串字典(0=long, 1=real, 2=string)"
+            )));
+        }
+        for _ in 0..6 {
+            let _ = cur.i32()?;
+        }
+        let _store_string_count = cur.i64()?;
+        let _compressed = cur.i8()?;
+        let _longest = cur.i64()?;
+        let page_count = cur.i64()?;
+        if page_count < 0 || page_count > 10_000_000 {
+            return Err(Error::Format(format!("字典页数异常: {page_count}")));
+        }
+
+        let mut pages = Vec::with_capacity(page_count as usize);
+        for _ in 0..page_count {
+            let _page_mask = cur.u64()?;
+            let _contains_nulls = cur.u8()?;
+            let _start_index = cur.u64()?;
+            let string_count = cur.u64()?;
+            let compressed = cur.u8()? != 0;
+            cur.expect(&[0xDD, 0xCC, 0xBB, 0xAA])?;
+
+            let mut page = LazyPage {
+                compressed,
+                string_count,
+                total_bits: 0,
+                charset_type_id: 0,
+                charset_used: 0,
+                encode_array: &[],
+                buffer: &[],
+                chars: &[],
+            };
+            if compressed {
+                page.total_bits = cur.u32()? as u64;
+                page.charset_type_id = cur.u32()?;
+                let buf_len = cur.u64()? as usize;
+                if page.charset_type_id == CHARSET_BASED {
+                    page.charset_used = cur.u8()?;
+                }
+                let _decode_bits = cur.u32()?;
+                page.encode_array = cur.take(128)?;
+                let _buffer_size = cur.u64()?;
+                page.buffer = cur.take(buf_len)?;
+            } else {
+                let _remaining = cur.u64()?;
+                let used_chars = cur.u64()? as usize;
+                let alloc_size = cur.u64()? as usize;
+                page.chars = cur.take(used_chars * 2)?;
+                let pad = alloc_size.saturating_sub(used_chars * 2);
+                if pad > 0 {
+                    let _ = cur.take(pad)?;
+                }
+            }
+            cur.expect(&[0xCD, 0xAB, 0xCD, 0xAB])?;
+            pages.push(page);
+        }
+
+        let handle_count = cur.u64()? as usize;
+        let elem_size = cur.u32()?;
+        if elem_size != 8 {
+            return Err(Error::Format(format!(
+                "记录句柄元素大小应为 8, 实际 {elem_size}"
+            )));
+        }
+        let handles = cur.take(handle_count * 8)?;
+
+        Ok(Self {
+            bytes,
+            pages,
+            handles,
+            handle_count,
+            fallback: None,
+        })
+    }
+
+    fn handle_at(&self, index: usize) -> Option<(u32, u32)> {
+        let chunk = self.handles.get(index * 8..index * 8 + 8)?;
+        Some((
+            u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+        ))
+    }
+
+    /// 句柄表里页号 >= `target` 的第一个下标(假定页号非递减).
+    fn lower_bound_page(&self, target: u64) -> usize {
+        let (mut lo, mut hi) = (0usize, self.handle_count);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let page = self
+                .handle_at(mid)
+                .map(|(_, page_id)| page_id as u64)
+                .unwrap_or(u64::MAX);
+            if page < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// 按需解一页; 返回 false 表示句柄表不是常规有序布局, 调用方应退回全量解析.
+    fn decode_page(
+        &mut self,
+        pid: usize,
+        index: usize,
+        cache: &mut StringPageCache,
+    ) -> Result<bool> {
+        let lo = self.lower_bound_page(pid as u64);
+        let hi = self.lower_bound_page(pid as u64 + 1);
+        if lo >= hi || index < lo || index >= hi {
+            return Ok(false);
+        }
+
+        let mut offsets: Vec<u32> = Vec::with_capacity(hi - lo);
+        let mut prev: Option<u32> = None;
+        for i in lo..hi {
+            let Some((offset, page_id)) = self.handle_at(i) else {
+                return Ok(false);
+            };
+            if page_id as usize != pid {
+                return Ok(false);
+            }
+            if let Some(previous) = prev {
+                if offset < previous {
+                    return Ok(false);
+                }
+            }
+            prev = Some(offset);
+            offsets.push(offset);
+        }
+
+        let page = &self.pages[pid];
+        let strings: Vec<String> = if page.compressed {
+            if offsets.is_empty() {
+                Vec::new()
+            } else {
+                let charset = if page.charset_type_id == CHARSET_GENERAL {
+                    Charset::General
+                } else if page.charset_type_id == CHARSET_BASED {
+                    if page.charset_used == 0 {
+                        Charset::Latin1
+                    } else {
+                        Charset::Single(page.charset_used)
+                    }
+                } else {
+                    return Err(Error::Unsupported(format!(
+                        "未知的字典字符集标识: 0x{:08x}",
+                        page.charset_type_id
+                    )));
+                };
+                pbix2csv_xmhuffman::decode_page(
+                    page.buffer,
+                    page.encode_array,
+                    &offsets,
+                    page.total_bits,
+                    charset,
+                )
+                .map_err(|e| Error::Format(format!("Huffman 解码失败: {e}")))?
+            }
+        } else {
+            let text = decode_utf16le(page.chars);
+            let mut parts: Vec<&str> = text.split('\0').collect();
+            if parts.last() == Some(&"") {
+                parts.pop();
+            }
+            if page.string_count != 0 && parts.len() as u64 != page.string_count {
+                parts.resize(page.string_count as usize, "");
+            }
+            parts.into_iter().map(|s| s.to_string()).collect()
+        };
+
+        cache.insert(pid, lo, strings);
+        Ok(true)
+    }
+
+    /// 取一个数据 ID 对应的字符串; 语义与 [`parse_string_dictionary`] 完全一致.
+    pub fn lookup(&mut self, id: i64, cache: &mut StringPageCache) -> Result<Option<String>> {
+        if id < XM_FIRST_DATA_ID {
+            return Ok(None);
+        }
+        let index = (id - XM_FIRST_DATA_ID) as usize;
+        if index >= self.handle_count {
+            return Ok(None);
+        }
+        if let Some(full) = &self.fallback {
+            return Ok(full.get(id).map(|s| s.to_string()));
+        }
+
+        let Some((_, page_id)) = self.handle_at(index) else {
+            return Ok(None);
+        };
+        let pid = page_id as usize;
+        if pid >= self.pages.len() {
+            return Ok(None);
+        }
+
+        if !cache.pages.contains_key(&pid) && !self.decode_page(pid, index, cache)? {
+            self.fallback = Some(parse_string_dictionary(self.bytes)?);
+            let full = self.fallback.as_ref().expect("刚写入");
+            return Ok(full.get(id).map(|s| s.to_string()));
+        }
+
+        let Some((lo, strings)) = cache.pages.get(&pid) else {
+            return Ok(None);
+        };
+        Ok(strings.get(index.saturating_sub(*lo)).cloned())
+    }
+}
+
 fn decode_utf16le(bytes: &[u8]) -> String {
     let usable = bytes.len() & !1;
     let mut units = Vec::with_capacity(usable / 2);
@@ -489,6 +780,60 @@ mod tests {
 
     fn i64_body(values: &[i64]) -> Vec<u8> {
         values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn lazy_string_dictionary_matches_full_on_samples() {
+        use std::path::PathBuf;
+
+        use crate::abf::Abf;
+        use crate::metadata::Model;
+
+        for name in ["small.pbix", "s6_types.pbix"] {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../testdata")
+                .join(name);
+            if !path.exists() {
+                continue;
+            }
+            let data = crate::xpress9::load_abf(&path, 256 << 20).unwrap();
+            let abf = Abf::parse(data.as_slice()).unwrap();
+            let entry = abf
+                .find("metadata.sqlitedb")
+                .into_iter()
+                .next()
+                .unwrap();
+            let model = Model::open(abf.read(data.as_slice(), entry).unwrap()).unwrap();
+            let mut checked = 0;
+            for table in &model.tables {
+                for col in &table.columns {
+                    let Some(dict_name) = col.dictionary.as_deref() else {
+                        continue;
+                    };
+                    let de = abf.find(dict_name).into_iter().next().unwrap();
+                    let bytes = abf.read(data.as_slice(), de).unwrap();
+                    if bytes.len() < 4
+                        || i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) != 2
+                    {
+                        continue;
+                    }
+                    let full = parse_string_dictionary(bytes).unwrap();
+                    let mut lazy = LazyStringDictionary::parse(bytes).unwrap();
+                    let mut cache = StringPageCache::default();
+                    for id in 0..(full.values.len() as i64 + 5) {
+                        let expected = full.get(id).map(|s| s.to_string());
+                        let got = lazy.lookup(id, &mut cache).unwrap();
+                        assert_eq!(
+                            got, expected,
+                            "{name} {}.{} id {id}",
+                            table.name, col.name
+                        );
+                    }
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "{name} 应至少有一个字符串字典");
+        }
     }
 
     #[test]

@@ -105,6 +105,17 @@ pub fn parse_idfmeta(bytes: &[u8]) -> Result<Vec<SegmentMeta>> {
     Ok(segments)
 }
 
+/// 只解析第一段的段元数据; 预览不必遍历整份段表.
+pub fn parse_idfmeta_first(bytes: &[u8]) -> Result<Option<SegmentMeta>> {
+    let mut cur = Cur::new(bytes);
+    cur.expect(b"<1:CP\0")?;
+    let n = cur.u64()? as usize;
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(parse_cs(&mut cur, false)?))
+}
+
 fn skip_csdos_nested(cur: &mut Cur) -> Result<()> {
     cur.expect(b"<1:CSDOs\0")?;
     let _size = cur.i64()?;
@@ -262,6 +273,88 @@ pub fn decode_segment_ids(seg: &IdfSegment, meta: &SegmentMeta) -> Vec<i64> {
     }
 
     out
+}
+
+/// 只解一段的前 `limit` 个数据 ID(预览用), 规则与 [`decode_segment_ids`] 一致.
+pub fn decode_segment_ids_prefix(seg: &IdfSegment, meta: &SegmentMeta, limit: usize) -> Vec<i64> {
+    let base = if meta.has_nulls {
+        XM_DATA_ID_NULL
+    } else {
+        meta.min_data_id as i64
+    };
+    let cap = (meta.records as usize).min(limit);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let packed_len = packed_len(&seg.words, meta.bit_width);
+    let mut out: Vec<i64> = Vec::with_capacity(cap);
+    let mut bp_offset: u64 = 0;
+
+    for &(data_value, repeat_value) in &seg.entries {
+        if out.len() >= cap {
+            break;
+        }
+        let remaining = (cap - out.len()) as u64;
+        let count = (repeat_value as u64).min(remaining);
+        if count == 0 {
+            continue;
+        }
+
+        if data_value as u64 + bp_offset == BITPACK_SENTINEL {
+            let start = (bp_offset as usize).min(packed_len);
+            let avail = packed_len - start;
+            let take = (count as usize).min(avail);
+            for i in 0..take {
+                out.push(packed_at(&seg.words, meta.bit_width, base, start + i));
+            }
+            if take < count as usize {
+                let fill = if packed_len > 0 {
+                    packed_at(&seg.words, meta.bit_width, base, packed_len - 1)
+                } else {
+                    base
+                };
+                out.extend(std::iter::repeat(fill).take(count as usize - take));
+            }
+            bp_offset += count;
+        } else {
+            out.extend(std::iter::repeat(data_value as i64).take(count as usize));
+        }
+    }
+
+    out
+}
+
+fn packed_len(words: &[u64], bit_width: u32) -> usize {
+    if bit_width == 0 || words.is_empty() {
+        return 0;
+    }
+    if words.len() == 1 && words[0] == 0 {
+        return 1;
+    }
+    let per_word = (64 / bit_width as usize).max(1);
+    words.len() * per_word
+}
+
+fn packed_at(words: &[u64], bit_width: u32, base: i64, index: usize) -> i64 {
+    if bit_width == 0 || words.is_empty() {
+        return base;
+    }
+    if words.len() == 1 && words[0] == 0 {
+        return base;
+    }
+    let per_word = (64 / bit_width as usize).max(1);
+    let word_ix = index / per_word;
+    let within = index % per_word;
+    let Some(&word) = words.get(word_ix) else {
+        return base;
+    };
+    let mask = if bit_width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bit_width) - 1
+    };
+    let v = (word >> (within * bit_width as usize)) & mask;
+    v as i64 + base
 }
 
 fn unpack(words: &[u64], bit_width: u32, base: i64) -> Vec<i64> {
@@ -630,5 +723,42 @@ mod tests {
         let ids = decode_segment_ids(&seg, &meta);
         assert_eq!(ids.len(), 10, "补齐后长度要等于声明的行数");
         assert!(ids.iter().all(|&v| v == 5), "缺数据时用基准值补齐");
+    }
+
+    #[test]
+    fn prefix_decode_matches_full() {
+        let word = (0..8u64).fold(0u64, |w, i| w | (i << (i * 8)));
+        let seg = IdfSegment {
+            entries: vec![(0xFFFF_FFFF, 4), (7, 6)],
+            words: vec![word],
+        };
+        let meta = SegmentMeta {
+            records: 10,
+            bit_width: 8,
+            min_data_id: 3,
+            ..Default::default()
+        };
+        let full = decode_segment_ids(&seg, &meta);
+        for limit in 0..=12 {
+            let got = decode_segment_ids_prefix(&seg, &meta, limit);
+            let want = &full[..limit.min(full.len())];
+            assert_eq!(got, want, "limit={limit}");
+        }
+    }
+
+    #[test]
+    fn prefix_decode_degenerate_zero_word() {
+        let seg = IdfSegment {
+            entries: vec![(0xFFFF_FFFF, 5)],
+            words: vec![0],
+        };
+        let meta = SegmentMeta {
+            records: 5,
+            bit_width: 8,
+            min_data_id: 9,
+            ..Default::default()
+        };
+        let full = decode_segment_ids(&seg, &meta);
+        assert_eq!(decode_segment_ids_prefix(&seg, &meta, 3), full[..3]);
     }
 }
