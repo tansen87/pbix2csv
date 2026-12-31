@@ -2245,7 +2245,7 @@ dependencies = [
 
 [[package]]
 name = "pbix2csv-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "pbix2csv-core",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "pbix2csv-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "pbix2csv-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cpui",
  "embed-resource",
@@ -2282,14 +2282,14 @@ dependencies = [
 
 [[package]]
 name = "pbix2csv-xmhuffman"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "pbix2csv-xpress9"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "cc",
 ]
